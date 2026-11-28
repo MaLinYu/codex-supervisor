@@ -67,22 +67,23 @@ agy plugin install https://github.com/cxgit12138/codex-supervisor
 **Windows（PowerShell）：**
 
 ```powershell
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.1）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.0）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$env:USERPROFILE\.gemini\config\plugins\codex-supervisor"
 ```
 
 **macOS / Linux：**
 
 ```bash
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.1）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.5.0）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/config/plugins/codex-supervisor"
 ```
 
-也可以直接从 [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases) 下载对应版本的源码压缩包，解压到上述 `codex-supervisor` 插件目录中。
+也可以从 [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases) 下载正式标签的 `codex-supervisor.zip`，用同页的 `codex-supervisor.zip.sha256` 核对文件后，解压到上述 `codex-supervisor` 插件目录中。
 
 #### 升级插件
 
-- **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.4.1`）；
+- 设置页可以检查正式发布。在面板底栏点「更新」查看发布说明、安装方式，或忽略该版本。
+- **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.5.0`）；
 - **通过 CLI 安装**：重新运行安装命令或拉取最新 Release；
 - 升级完成后，若已有旧版桥接进程在运行，待当前任务结束执行一次 `codex-ctl.mjs stop`，然后**重启一次 Antigravity 客户端**（使新版 MCP 面板与 `hooks.json` 生效）。
 
@@ -210,7 +211,7 @@ codex-supervisor/
 agy plugin install https://github.com/cxgit12138/codex-supervisor
 ```
 
-Or clone manually into Antigravity's global plugins directory (append `--branch v1.4.1` to pin a stable release, or download a source archive from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
+Or clone manually into Antigravity's global plugins directory (append `--branch v1.5.0` to pin a stable release, or download the plugin ZIP and checksum from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
 
 ```powershell
 # Windows (PowerShell)

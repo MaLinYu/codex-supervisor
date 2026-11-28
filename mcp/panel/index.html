@@ -1,16 +1,11 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Codex Supervisor</title>
-  <script src="/preload.js"></script>
-  <link rel="stylesheet" href="./styles.css?v=1.4.1-4">
-</head>
-<body>
-  <div class="shell">
-    <!-- Top bar: session switcher & controls -->
-    <header class="topbar">
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Supervisor</title><style><!-- STYLES --></style></head>
+<body><main class="shell" id="panel">
+  <div id="panel-notice" class="empty-state" role="status">在当前对话运行 codex-ctl panel，使用返回的授权打开监管会话。</div>
+<section id="thread" hidden>
+    <div class="topbar">
       <div class="session-row">
         <span id="status-dot" class="dot dot-idle" title="会话状态"></span>
         <div id="session-picker" class="session-picker">
@@ -38,19 +33,16 @@
           </svg>
         </button>
       </div>
-
       <div class="meta-bar">
         <div id="meta-chips" class="meta-chips"></div>
         <div id="detail-mode" class="segmented" role="group" aria-label="内容详略档位">
-          <button type="button" class="seg-btn" data-mode="minimal" title="仅显示核心双边对话">简洁</button>
+          <button type="button" class="seg-btn" data-mode="concise" title="仅显示核心双边对话">简洁</button>
           <button type="button" class="seg-btn on" data-mode="default" title="核心对话 + 过程说明与计划（不含工具调用）">默认</button>
           <button type="button" class="seg-btn" data-mode="detailed" title="全部展开（含命令、文件改动及其他工具调用）">详细</button>
         </div>
       </div>
-    </header>
-
-    <!-- Chat stream: Left = Codex, Right = Antigravity Supervisor -->
-    <main id="chat-scroll" class="chat-scroll" aria-live="polite">
+    </div>
+    <div id="chat-scroll" class="chat-scroll" aria-live="polite">
       <div id="empty-state" class="empty-state hidden">
         <div class="empty-title">暂无监管会话记录</div>
         <div class="empty-desc">在对话里让我派 Codex 干活后，双方的派单、插队、阶段汇报和验收回复会实时显示在这里。</div>
@@ -69,11 +61,8 @@
           <div id="live-draft" class="bubble-body"></div>
         </div>
       </div>
-    </main>
+    </div>
 
     <button type="button" id="scroll-bottom-btn" class="scroll-btn hidden" title="回到最新消息">↓ 最新消息</button>
-  </div>
-
-  <script src="./app.js?v=1.4.1-4"></script>
-</body>
-</html>
+</section>
+</main><script><!-- SCRIPTS --></script></body></html>

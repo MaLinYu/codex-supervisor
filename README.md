@@ -17,7 +17,7 @@
 
 ### 核心特性
 
-- **原生侧边栏实时对话面板（Sidecar UI）**
+- **MCP Apps 侧栏实时对话面板**
   - 左 Codex / 右 Antigravity 双边气泡流，实时同步派单、插队、主动汇报、审批问答、执行出错与最终回复；
   - 支持 **三档详略切换**（`简洁` 仅核心对话 / `默认` 含过程说明、计划与系统状态 / `详细` 展开全部读取文件、搜索代码、列出目录、执行命令、修改文件、查看图片、网页搜索、MCP 工具、协作子代理等工具调用与可折叠输出）；
   - 顶部显示工作区目录、模型名与沙箱标签，每条 Codex 气泡自动标注当前回合的模型名与思考深度（`model · effort`）；
@@ -39,13 +39,13 @@
 - **开箱即用 & 安全隔离**
   - **0 外部 npm 依赖**，纯 Node.js 内置模块 + Antigravity 内置 `sidecar_sdk`；
   - 桥接服务仅监听 `127.0.0.1` 随机端口 + 随机 Bearer Token，运行态与日志统一落在 `~/.gemini/cache/codex-supervisor/`（Windows 自动收紧 NTFS DACL，macOS/Linux 为 `0o700` / `0o600`），不污染任何项目仓库；
-  - Sidecar API 使用 `POST` + `X-Sidecar-Token` 鉴权。
+  - 面板使用 Bridge 为当前对话签发的短期授权，只读取该对话拥有的监管会话。
 
 ---
 
 ### 环境要求
 
-- **Antigravity**（支持 Plugins 与 Aux Pane Sidecar UI）
+- **Antigravity App**（支持插件与 MCP Apps 侧栏）
 - **Node.js >= 22**
 - 本机已安装并登录 **OpenAI Codex**（以下任一即可）：
   - **Codex Desktop App**（Windows 自动发现 `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`，macOS 自动发现 `/Applications/Codex.app/Contents/Resources/codex`）
@@ -83,7 +83,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 - **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.4.1`）；
 - **通过 CLI 安装**：重新运行安装命令或拉取最新 Release；
-- 升级完成后，若已有旧版桥接进程在运行，待当前任务结束执行一次 `codex-ctl.mjs stop`，然后**重启一次 Antigravity 客户端**（使新版 Sidecar 面板与 `hooks.json` 生效）。
+- 升级完成后，若已有旧版桥接进程在运行，待当前任务结束执行一次 `codex-ctl.mjs stop`，然后**重启一次 Antigravity 客户端**（使新版 MCP 面板与 `hooks.json` 生效）。
 
 安装完成后：
 1. 在 Antigravity 的 **Plugins / Customizations** 页面确认 **Codex Supervisor** 已启用（首次安装或升级后建议重启一次客户端）；
@@ -92,6 +92,8 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 ---
 
 ### 快速上手
+
+派单后运行 `node $CTL panel <threadId>`，将返回的 `ticket` 交给 `open_thread` 工具，宿主会自动打开监管面板。侧栏菜单手动打开时，可在所属 Antigravity 对话申请授权。接管线程或重启 Bridge 后，由所属对话重新打开。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 
@@ -118,12 +120,11 @@ codex-supervisor/
 ├── assets/
 │   ├── logo.svg                        # 插件图标
 │   └── demo.gif                        # 实时监工与双边对话演示动图
-├── sidecars/codex_panel/               # 原生右侧边栏面板（Sidecar UI）
-│   ├── sidecar.json                    # Aux Pane 入口配置
-│   ├── main.mjs                        # 只读本地后端（解析日志 + 叠加实时状态 + ETag）
-│   ├── index.html                      # 面板结构
-│   ├── styles.css                      # 跟随宿主亮/暗主题样式
-│   └── app.js                          # 三档过滤与实时气泡渲染
+├── mcp_config.json                     # MCP 服务注册
+├── mcp/
+│   ├── server.mjs                      # 面板工具和资源
+│   ├── panel/                          # 聊天界面与授权范围内的日志读取
+│   └── vendor/                         # 随包 MCP Apps SDK
 ├── skills/codex-supervisor/            # 渐进式披露 Skill（低上下文开销）
 │   ├── SKILL.md                        # Antigravity 监工操作协议
 │   └── scripts/
@@ -139,6 +140,7 @@ codex-supervisor/
 
 | 命令 | 说明 |
 | :--- | :--- |
+| `panel <threadId>` | 在所属对话为监管面板签发授权 |
 | `models` / `threads` | 列出本地 Codex 可用模型、历史会话与默认配置 |
 | `start` / `send` | 新建会话并派发任务，或在原线程继续追问/返工（支持 `--model` / `--effort` / `--mode plan\|default` / `--sandbox` / `--approval`） |
 | `resume` / `fork` | 接管或无冲突分叉本地已有 Codex 会话（支持 `resume --claim` 对干净线程显式转移自动通知路由） |
@@ -167,7 +169,7 @@ codex-supervisor/
    - 通过 `resume` / `fork` 接管的桌面端旧会话仍完整支持派单追问、中途 `steer` 插队、`interrupt` 喊停、审批与提问接管以及侧边栏实时展示。
 
 4. **安装或更新插件后侧边栏空白 / 入口未出现 / Hook 未生效**
-   - Sidecar 后端进程、前端缓存与根目录 `hooks.json` 均在客户端启动时初始化（部分 Antigravity 版本热重载插件时不会重新注册 Hook 或重启 Sidecar）；首次安装或升级后，请**重启一次 Antigravity 客户端**。
+   - MCP 服务、前端缓存与根目录 `hooks.json` 均在客户端启动时初始化（部分 Antigravity 版本热重载插件时不会重新注册 Hook 或重启 MCP 服务）；首次安装或升级后，请**重启一次 Antigravity 客户端**。
    - 若升级前已有旧版 `bridge-daemon.mjs` 在运行，旧实例仍兼容现有 `wait` 流程；待当前任务结束后执行 `codex-ctl.mjs stop` 即可平滑切换到支持 Hook 与 `inbox` 的新版守护进程。
 
 5. **常驻桥接进程与写锁释放**
@@ -188,7 +190,7 @@ codex-supervisor/
 
 ### Highlights
 
-- **Native Side-Pane Chat Viewer (`sidecars/codex_panel`)**: Live left (Codex) / right (Antigravity) conversation stream with a 3-tier detail switcher (`Minimal` / `Default` / `Detailed`), workspace & model badges, per-bubble `model · effort` indicators, collapsible command/diff/tool outputs, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
+- **MCP Apps Side-Pane Chat Viewer**: Live left (Codex) / right (Antigravity) conversation stream with a 3-tier detail switcher (`Minimal` / `Default` / `Detailed`), workspace & model badges, per-bubble `model · effort` indicators, collapsible command/diff/tool outputs, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
 - **Zero-Polling Reactive Supervision + Activity-Aware Stall Watchdog + Hook Notifications**: A local `127.0.0.1` bridge daemon (`bridge-daemon.mjs`) holds the `codex app-server --stdio` session (verified against `codex-cli 0.169.1`) and wakes background `wait` calls only on milestones, requests, completion, errors, or genuine turn silence (default 10 min stall watchdog + 30 min per-request hard ceiling, eliminating spurious wakeups on healthy long runs; graceful fallback to 600s fixed wait on older daemons). Even when Antigravity is busy without an active `wait`, bundled `hooks.json` (`PreInvocation` and conditional `Stop` on clients emitting `NO_TOOL_CALL` + `continuationActive: false`) injects fixed-template reminders between tool turns — including deduplicated `turn_watchdog` inbox alerts when an owned running turn stalls or hits the 30 min no-contact ceiling — so Antigravity can safely inspect paginated untrusted Codex payloads (≤16 KiB/page, auto-ACK on complete CLI stdout) via `codex-ctl.mjs inbox` and arm `wait` before going idle.
 - **Native Bidirectional `message_supervisor` Tool**: Codex can proactively push non-blocking progress updates (`wait_for_reply: false`) or pause to ask the supervisor for decisions (`wait_for_reply: true`).
 - **Mid-Turn Steering (`turn/steer`), Approvals & Thread Forking**: Inject corrections while Codex is still working, handle command/patch/permission approvals explicitly, and `fork` Codex Desktop threads cleanly without writer-lock conflicts.
@@ -218,9 +220,9 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$env:USERPROFILE\.
 git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/config/plugins/codex-supervisor"
 ```
 
-To upgrade, run `git pull` (or check out the latest release tag), stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the Sidecar reload cleanly.
+To upgrade, run `git pull` (or check out the latest release tag), stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the MCP server reload cleanly.
 
-Then open the live chat panel via the sidecar **`+`** button → **Codex Supervisor**, and ask Antigravity to delegate a task to Codex. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` to execute the portable E2E suites.
+Then open the live chat panel via the MCP Apps **`+`** button → **Codex Supervisor**, and ask Antigravity to delegate a task to Codex. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` to execute the portable E2E suites.
 
 ### Notes & Troubleshooting
 

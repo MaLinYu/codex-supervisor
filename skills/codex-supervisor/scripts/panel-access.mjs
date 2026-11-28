@@ -1,0 +1,42 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+
+const threadIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
+const lifetimeMs = 8 * 60 * 60 * 1000;
+
+function forbidden() {
+  return Object.assign(new Error("没有这个会话的面板授权，请在所属对话重新打开面板。"), { statusCode: 403 });
+}
+
+// A token belongs to one owning conversation and one generation of its anchor thread.
+export function createPanelAccess(owners, now = Date.now) {
+  const key = randomBytes(32);
+  const sign = payload => createHmac("sha256", key).update(payload).digest();
+
+  function issue(owner, threadId) {
+    const entry = owners.get(threadId);
+    if (!owner || typeof threadId !== "string" || !threadIdPattern.test(threadId) ||
+        entry?.ownerConversationId !== owner) throw forbidden();
+    const payload = Buffer.from(JSON.stringify([owner, threadId, entry.ownerGen, now() + lifetimeMs])).toString("base64url");
+    return payload + "." + sign(payload).toString("base64url");
+  }
+
+  function scope(token, requestedThread) {
+    if (typeof token !== "string" || !/^[\w-]{1,1024}\.[\w-]{43}$/.test(token)) throw forbidden();
+    const [payload, signature] = token.split(".");
+    if (!timingSafeEqual(sign(payload), Buffer.from(signature, "base64url"))) throw forbidden();
+    const [owner, anchor, ownerGen, expiresAt] = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+    const entry = owners.get(anchor);
+    if (now() >= expiresAt || entry?.ownerConversationId !== owner || entry.ownerGen !== ownerGen) throw forbidden();
+
+    const threadId = requestedThread === undefined ? anchor : requestedThread;
+    if (typeof threadId !== "string" || !threadIdPattern.test(threadId) ||
+        owners.get(threadId)?.ownerConversationId !== owner) throw forbidden();
+    const threadIds = [];
+    for (const [id, record] of owners) {
+      if (record.ownerConversationId === owner && threadIdPattern.test(id)) threadIds.push(id);
+    }
+    return { owner, anchor, threadId, threadIds };
+  }
+
+  return { issue, scope };
+}

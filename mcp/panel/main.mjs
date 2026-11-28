@@ -1,29 +1,14 @@
-/**
- * Codex Supervisor Sidecar Panel Backend.
- * Read-only HTTP server using Antigravity's built-in SidecarApp SDK.
- * Reads persisted JSONL logs from ~/.gemini/cache/codex-supervisor/logs/,
- * enriches titles from ~/.codex/session_index.jsonl, and merges live status
- * from the running bridge daemon (if active) at zero LLM token cost.
- */
-
+// Build the chat view from the threads authorized by the bridge.
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
+import { stateDir } from "../bridge-client.mjs";
 
-const fallbackSdk = pathToFileURL(
-  path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "index.mjs")
-).href;
-const { SidecarApp, Response } = await import("sidecar_sdk").catch(() => import(fallbackSdk));
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const STATE_DIR = process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
-const LOGS_DIR = path.join(STATE_DIR, "logs");
-const STATE_FILE = path.join(STATE_DIR, "daemon.json");
-const CODEX_SESSION_INDEX = path.join(os.homedir(), ".codex", "session_index.jsonl");
-const CODEX_STATE_DB = path.join(os.homedir(), ".codex", "state_5.sqlite");
-const NO_STORE = { "Cache-Control": "no-store" };
+const LOGS_DIR = path.join(stateDir, "logs");
+const CODEX_HOME = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+const CODEX_SESSION_INDEX = path.join(CODEX_HOME, "session_index.jsonl");
+const CODEX_STATE_DB = path.join(CODEX_HOME, "state_5.sqlite");
 
 let sqliteMod = null;
 try {
@@ -67,11 +52,6 @@ function getCodexDbMetaMap(threadIds) {
   return dbMetaCache.map;
 }
 
-const STATIC = {
-  "/styles.css": ["styles.css", "text/css; charset=utf-8"],
-  "/app.js": ["app.js", "application/javascript; charset=utf-8"],
-};
-
 // ---------- Session Title Index (cached by mtime) ----------
 let indexCache = { mtimeMs: 0, size: 0, titles: new Map() };
 function getSessionTitleMap() {
@@ -94,70 +74,6 @@ function getSessionTitleMap() {
   } catch {
     return indexCache.titles;
   }
-}
-
-// ---------- Live Daemon Status (non-blocking, bounded full lifecycle) ----------
-function fetchLiveDaemonStatus() {
-  return new Promise((resolve) => {
-    let state;
-    try {
-      if (!fs.existsSync(STATE_FILE)) return resolve(null);
-      state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-    } catch {
-      return resolve(null);
-    }
-    const validPort = Number.isInteger(state?.port) && state.port > 0 && state.port <= 65535;
-    const validToken = typeof state?.token === "string" && state.token.length > 0;
-    if (!validPort || !validToken) return resolve(null);
-
-    let settled = false;
-    let req;
-    const done = (val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(deadline);
-      resolve(val);
-    };
-    const deadline = setTimeout(() => {
-      try {
-        req?.destroy();
-      } catch {}
-      done(null);
-    }, 500);
-
-    try {
-      req = http.request(
-        {
-          host: "127.0.0.1",
-          port: state.port,
-          method: "GET",
-          path: "/status",
-          headers: { Authorization: `Bearer ${state.token}` },
-        },
-        (res) => {
-          const chunks = [];
-          res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-          res.on("aborted", () => done(null));
-          res.on("error", () => done(null));
-          res.on("close", () => {
-            if (!res.complete) done(null);
-          });
-          res.on("end", () => {
-            if (res.statusCode !== 200) return done(null);
-            try {
-              done(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-            } catch {
-              done(null);
-            }
-          });
-        }
-      );
-      req.on("error", () => done(null));
-      req.end();
-    } catch {
-      done(null);
-    }
-  });
 }
 
 // ---------- Human-friendly Log Parser ----------
@@ -839,155 +755,109 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
   };
 }
 
-function listLogFiles() {
-  if (!fs.existsSync(LOGS_DIR)) return [];
-  const out = [];
-  for (const name of fs.readdirSync(LOGS_DIR)) {
-    if (!name.endsWith(".jsonl")) continue;
-    const full = path.join(LOGS_DIR, name);
+export function panelLogPath(threadId) {
+  if (typeof threadId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(threadId)) throw new Error("无效的监管线程");
+  return path.join(LOGS_DIR, threadId + ".jsonl");
+}
+
+function logFile(threadId) {
+  const filePath = panelLogPath(threadId);
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size === 0) return null;
+  return { threadId, filePath, mtimeMs: stat.mtimeMs, size: stat.size };
+}
+
+export function readPanelState(scope, previousEtag) {
+  const requestedThread = scope.threadId;
+  const liveMap = new Map(scope.live.map(thread => [thread.threadId, thread]));
+  const titleMap = getSessionTitleMap();
+  const logFiles = scope.threadIds.map(logFile).filter(Boolean).sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const dbMetaMap = getCodexDbMetaMap(logFiles.map((f) => f.threadId));
+
+  const seen = new Set();
+  const parsedById = new Map();
+  const sessions = [];
+  for (const f of logFiles) {
+    seen.add(f.threadId);
     try {
-      const st = fs.statSync(full);
-      if (st.size === 0) continue;
-      out.push({ threadId: name.slice(0, -6), filePath: full, mtimeMs: st.mtimeMs, size: st.size });
-    } catch {}
+      const parsed = parseThreadLogCached(f.filePath, f.threadId, titleMap, liveMap, dbMetaMap);
+      parsedById.set(f.threadId, parsed);
+      sessions.push(parsed.meta);
+    } catch {
+      // Isolate per-file deletion/rotation or parse error so one bad file never breaks the panel
+    }
   }
-  out.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return out;
-}
-
-// ---------- Sidecar HTTP Server ----------
-const app = new SidecarApp();
-
-app.page("/", () =>
-  new Response(fs.readFileSync(path.join(__dirname, "index.html"), "utf8"), {
-    contentType: "text/html; charset=utf-8",
-    headers: NO_STORE,
-  })
-);
-
-for (const [route, [file, contentType]] of Object.entries(STATIC)) {
-  app.api(
-    route,
-    () =>
-      new Response(fs.readFileSync(path.join(__dirname, file), "utf8"), {
-        contentType,
-        headers: NO_STORE,
-      }),
-    "GET"
-  );
-}
-
-// Use POST so SidecarApp's X-Sidecar-Token validation is strictly enforced on session data
-app.api(
-  "/api/state",
-  async (data) => {
-    const requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
-    const liveStatus = await fetchLiveDaemonStatus();
-    const liveMap = new Map();
-    if (liveStatus && Array.isArray(liveStatus.threads)) {
-      const pendingByThread = new Map();
-      for (const r of liveStatus.pendingRequests || []) {
-        pendingByThread.set(r.threadId, (pendingByThread.get(r.threadId) || 0) + 1);
-      }
-      for (const t of liveStatus.threads) {
-        liveMap.set(t.threadId, { ...t, pendingRequestsCount: pendingByThread.get(t.threadId) || 0 });
-      }
-    }
-
-    const titleMap = getSessionTitleMap();
-    const logFiles = listLogFiles().slice(0, 40);
-    const dbMetaMap = getCodexDbMetaMap(logFiles.map((f) => f.threadId));
-
-    const seen = new Set();
-    const parsedById = new Map();
-    const sessions = [];
-    for (const f of logFiles) {
-      seen.add(f.threadId);
-      try {
-        const parsed = parseThreadLogCached(f.filePath, f.threadId, titleMap, liveMap, dbMetaMap);
-        parsedById.set(f.threadId, parsed);
-        sessions.push(parsed.meta);
-      } catch {
-        // Isolate per-file deletion/rotation or parse error so one bad file never breaks the panel
-      }
-    }
-    for (const [tid, live] of liveMap.entries()) {
-      if (seen.has(tid)) continue;
-      const liveEffort = "effort" in live ? (live.effort || null) : null;
-      sessions.unshift({
-        threadId: tid,
-        name: live.name || titleMap.get(tid) || `会话 ${tid.slice(0, 8)}`,
-        cwd: cleanWinPath(live.cwd),
-        model: live.model,
-        effort: liveEffort,
-        lastModelSub: resolveLiveModelSub(live, live.model || null, liveEffort),
-        sandbox: live.sandbox,
-        status: live.status || "running",
-        updatedAt: new Date().toISOString(),
-        mtimeMs: Date.now(),
-        size: 0,
-        visibleCount: 0,
-        processCount: 0,
-        pendingRequestsCount: live.pendingRequestsCount || 0,
-        isLive: true,
-      });
-    }
-
-    // Sort active/waiting live threads first, then most recently updated
-    sessions.sort((a, b) => {
-      const aActive = a.status === "running" || a.status === "waiting_input" ? 1 : 0;
-      const bActive = b.status === "running" || b.status === "waiting_input" ? 1 : 0;
-      if (aActive !== bActive) return bActive - aActive;
-      return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+  for (const [tid, live] of liveMap.entries()) {
+    if (seen.has(tid)) continue;
+    const liveEffort = "effort" in live ? (live.effort || null) : null;
+    sessions.unshift({
+      threadId: tid,
+      name: live.name || titleMap.get(tid) || `会话 ${tid.slice(0, 8)}`,
+      cwd: cleanWinPath(live.cwd),
+      model: live.model,
+      effort: liveEffort,
+      lastModelSub: resolveLiveModelSub(live, live.model || null, liveEffort),
+      sandbox: live.sandbox,
+      status: live.status || "running",
+      updatedAt: new Date().toISOString(),
+      mtimeMs: Date.now(),
+      size: 0,
+      visibleCount: 0,
+      processCount: 0,
+      pendingRequestsCount: live.pendingRequestsCount || 0,
+      isLive: true,
     });
+  }
 
-    const activeId =
-      requestedThread && sessions.some((s) => s.threadId === requestedThread)
-        ? requestedThread
-        : sessions[0]?.threadId || null;
+  // Sort active/waiting live threads first, then most recently updated
+  sessions.sort((a, b) => {
+    const aActive = a.status === "running" || a.status === "waiting_input" ? 1 : 0;
+    const bActive = b.status === "running" || b.status === "waiting_input" ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+  });
 
-    let active = null;
-    if (activeId) {
-      if (parsedById.has(activeId)) {
-        active = parsedById.get(activeId);
-      } else {
-        const sMeta = sessions.find((s) => s.threadId === activeId);
-        active = {
-          meta: sMeta,
-          inFlightDraft: liveMap.get(activeId)?.inFlightDraft || "",
-          messages: [],
-        };
-      }
+  const activeId = sessions.some(session => session.threadId === requestedThread) ? requestedThread : null;
+  let active = null;
+  if (activeId) {
+    if (parsedById.has(activeId)) {
+      active = parsedById.get(activeId);
+    } else {
+      const sMeta = sessions.find((s) => s.threadId === activeId);
+      active = {
+        meta: sMeta,
+        inFlightDraft: liveMap.get(activeId)?.inFlightDraft || "",
+        inFlightDraftItemIds: liveMap.get(activeId)?.inFlightDraftItemIds || [],
+        messages: [],
+      };
     }
+  }
 
-    const sessionSig = sessions
-      .map((s) => `${s.threadId}:${s.status}:${s.size}:${s.name}:${s.cwd || ""}:${s.model || ""}:${s.effort || ""}:${s.lastModelSub || ""}:${s.sandbox || ""}:${s.visibleCount}`)
-      .join(",");
-    const draftSig = active?.inFlightDraft || "";
-    const etag = [
-      Boolean(liveStatus),
-      sessionSig,
-      activeId || "",
-      active?.meta?.status || "",
-      active?.meta?.activeTurnFinalized ? 1 : 0,
-      active?.meta?.lastModelSub || "",
-      active?.meta?.pendingRequestsCount || 0,
-      draftSig,
-    ].join("|");
+  const sessionSig = sessions
+    .map((s) => `${s.threadId}:${s.status}:${s.size}:${s.name}:${s.cwd || ""}:${s.model || ""}:${s.effort || ""}:${s.lastModelSub || ""}:${s.sandbox || ""}:${s.visibleCount}`)
+    .join(",");
+  const draftSig = active?.inFlightDraft || "";
+  const etag = createHash("sha256").update(JSON.stringify([
+    sessionSig,
+    activeId || "",
+    active?.meta?.status || "",
+    active?.meta?.activeTurnFinalized ? 1 : 0,
+    active?.meta?.lastModelSub || "",
+    active?.meta?.pendingRequestsCount || 0,
+    draftSig,
+    active?.inFlightDraftItemIds,
+    active?.meta?.mtimeMs,
+  ])).digest("hex");
 
-    if (data.etag && data.etag === etag) {
-      return { unchanged: true, etag };
-    }
+  if (previousEtag === etag) {
+    return { unchanged: true, etag };
+  }
 
-    return {
-      etag,
-      daemonOnline: Boolean(liveStatus),
-      sessions,
-      activeThreadId: activeId,
-      active,
-    };
-  },
-  "POST"
-);
-
-app.run();
+  return {
+    etag,
+    daemonOnline: true,
+    sessions,
+    activeThreadId: activeId,
+    active,
+  };
+}

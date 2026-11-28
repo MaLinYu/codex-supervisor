@@ -9,6 +9,7 @@
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
+import { createPanelAccess } from "./panel-access.mjs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -653,6 +654,7 @@ let inboxRotateOffset = 0;
 const pendingServerRequests = new Map(); // reqId (string `${INSTANCE_ID}:${seq}`) -> entry
 const threads = new Map(); // threadId -> ThreadState
 const threadOwners = new Map(); // threadId -> { ownerConversationId, ownerGen } (preserved across idle eviction)
+const panelAccess = createPanelAccess(threadOwners);
 const evictedThreadSeq = new Map(); // threadId -> last nextSeq before idle eviction
 const threadLocks = new Map(); // threadId -> Promise chain
 const activeBatches = new Map(); // batchId -> { batchId, instanceId, conversationId, expiresAt, entries }
@@ -4103,6 +4105,24 @@ async function handleApi(req, res) {
     }
   }
 
+  // The panel credential never authorizes the full bridge API.
+  if (url.pathname === "/panel/scope" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      if (!auth.startsWith("Panel ") || Object.keys(body).some(key => key !== "threadId")) {
+        return jsonResponse(res, 403, { error: "没有这个会话的面板授权。" });
+      }
+      const scope = panelAccess.scope(auth.slice(6), body.threadId);
+      const live = scope.threadIds.flatMap(threadId => {
+        const st = threads.get(threadId);
+        return st ? [{ ...buildCompactSummary(st), pendingRequestsCount: listPendingRequests(threadId).length }] : [];
+      });
+      return jsonResponse(res, 200, { threadId: scope.threadId, threadIds: scope.threadIds, live });
+    } catch (err) {
+      return jsonResponse(res, err.statusCode || 500, { error: err.message });
+    }
+  }
+
   if (auth !== `Bearer ${authToken}`) {
     return jsonResponse(res, 401, { error: "Unauthorized" });
   }
@@ -4110,6 +4130,11 @@ async function handleApi(req, res) {
   lastActivityMs = Date.now();
 
   try {
+    if (url.pathname === "/panel/grant" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const ticket = panelAccess.issue(normalizeConversationId(body.ownerConversationId), body.threadId);
+      return jsonResponse(res, 200, { ticket });
+    }
     if (url.pathname === "/inbox" && req.method === "POST") {
       const body = await readJsonBody(req);
       return jsonResponse(res, 200, handleInboxRead(body));

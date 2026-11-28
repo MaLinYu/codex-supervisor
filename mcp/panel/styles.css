@@ -753,3 +753,8 @@ html, body {
     transition: none !important;
   }
 }
+
+[hidden] { display: none !important; }
+#thread { display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative; }
+#chat-scroll { min-height: 0; }
+#panel-notice { margin: auto; }

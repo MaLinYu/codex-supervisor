@@ -1,12 +1,6 @@
-/**
- * Codex Supervisor Sidecar Panel Frontend.
- * Polls /api/state with ETag caching, syncs Antigravity theme, renders
- * human-friendly left/right chat bubbles, and switches between Codex sessions.
- */
-(() => {
-  const POLL_MS = 1400;
+function chatRenderer(openThread, refresh) {
   const COLLAPSE_MAX_PX = 260;
-  const COLLAPSE_TRIGGER_PX = COLLAPSE_MAX_PX + 56; // Avoid folding bubbles that only overflow by 1-2 lines
+  const COLLAPSE_TRIGGER_PX = COLLAPSE_MAX_PX + 56;
   const CHEVRON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>`;
   const CHECK_SVG = `<svg class="session-opt-check" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>`;
   const $ = (id) => document.getElementById(id);
@@ -16,25 +10,22 @@
     : null;
   const prefersReducedMotion = () => Boolean(reducedMotionQuery?.matches);
 
-  const VALID_MODES = new Set(["minimal", "default", "detailed"]);
+  const VALID_MODES = new Set(["concise", "default", "detailed"]);
   let initialMode = "default";
   try {
     const saved = localStorage.getItem("codex_panel_detail_mode");
-    if (saved && VALID_MODES.has(saved)) initialMode = saved;
+    if (saved === "minimal") initialMode = "concise";
+    else if (VALID_MODES.has(saved)) initialMode = saved;
   } catch {}
 
   const state = {
-    etag: "",
-    selectedThreadId: "",
-    detailMode: initialMode, // "minimal" | "default" | "detailed"
+    detailMode: initialMode, // "concise" | "default" | "detailed"
     data: null,
-    timer: null,
     stickToBottom: true,
     autoScrolling: false,
     autoScrollRaf: 0,
     pendingScrollRaf: 0,
     userScrollGen: 0,
-    reqSeq: 0,
     lastListKey: "",
     renderedThreadId: "",
     renderedMode: "",
@@ -51,50 +42,6 @@
   };
 
   const bubbleAnimCleanups = new WeakMap();
-
-  function showDiagError(msg) {
-    const text = String(msg || "未知错误");
-    const trigTitle = $("session-trigger-title");
-    const trigCount = $("session-trigger-count");
-    if (trigTitle && !state.data) {
-      trigTitle.textContent = `错误: ${text.slice(0, 60)}`;
-      if (trigCount) trigCount.classList.add("hidden");
-    }
-    const empty = $("empty-state");
-    if (empty && !state.data) {
-      empty.classList.remove("hidden");
-      const t = empty.querySelector(".empty-title");
-      const d = empty.querySelector(".empty-desc");
-      if (t) t.textContent = "加载会话失败";
-      if (d) d.textContent = text;
-    }
-  }
-
-  window.addEventListener("error", (e) => showDiagError(`JS Error: ${e.message || e.error}`));
-  window.addEventListener("unhandledrejection", (e) => showDiagError(`Promise Error: ${e.reason?.message || e.reason}`));
-
-  // ---------- Host Theme Sync ----------
-  function syncScheme() {
-    const probe = document.createElement("span");
-    probe.style.cssText = "position:absolute;visibility:hidden;color:var(--background, #f6f7f9)";
-    document.documentElement.appendChild(probe);
-    const c = getComputedStyle(probe).color;
-    probe.remove();
-    const nums = (c.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length < 3) return;
-    const scale = c.startsWith("color(") ? 1 : 255;
-    const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const theme = lum < 0.5 ? "dark" : "light";
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
-    }
-  }
-  syncScheme();
-  new MutationObserver(syncScheme).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["style"],
-  });
 
   // ---------- Safe Markdown Rendering ----------
   const esc = (s) =>
@@ -281,7 +228,6 @@
     trigger.setAttribute("aria-expanded", "true");
     state.highlightedThreadId =
       initialThreadId ||
-      state.selectedThreadId ||
       state.data?.activeThreadId ||
       state.sessions[0]?.threadId ||
       "";
@@ -303,14 +249,12 @@
 
   function selectSession(threadId) {
     if (!threadId) return;
-    const prevId = state.selectedThreadId || state.data?.activeThreadId || "";
+    const prevId = state.data?.activeThreadId || "";
     closeSessionMenu(true);
     if (threadId === prevId) return;
     cancelAutoScroll();
-    state.selectedThreadId = threadId;
-    state.etag = "";
     state.stickToBottom = true;
-    poll(true);
+    openThread(threadId);
   }
 
   // ---------- Render ----------
@@ -433,7 +377,7 @@
           <button type="button" class="bubble-expand-btn hidden" data-expand-id="${esc(m.id)}" aria-controls="${bodyId}" aria-expanded="false"><span class="expand-label">显示更多</span>${CHEVRON_SVG}</button>`
       : `<div class="bubble-body">${renderMarkdown(m.text)}</div>`;
     return `
-      <div class="msg-row side-${m.side}" data-row-id="${esc(m.id)}">
+      <div class="msg-row side-${isSup ? "supervisor" : "codex"}" data-row-id="${esc(m.id)}">
         <div class="${cls}" data-bubble-id="${esc(m.id)}"${isCollapsible ? ' data-collapsible="1"' : ""}>
           <div class="bubble-head">
             <span class="role-name">${role}</span>
@@ -533,6 +477,15 @@
     );
   }
 
+  function rememberOpenDetails(list) {
+    if (!state.renderedThreadId) return;
+    for (const det of list.querySelectorAll("details[data-msg-id]")) {
+      const key = state.renderedThreadId + ":" + det.dataset.msgId;
+      if (det.open) state.openDetails.add(key);
+      else state.openDetails.delete(key);
+    }
+  }
+
   function renderActive(data) {
     const dot = $("status-dot");
     const chips = $("meta-chips");
@@ -544,11 +497,13 @@
     const active = data.active;
     if (!active) {
       cancelAutoScroll();
+      rememberOpenDetails(list);
       dot.className = "dot dot-idle";
       chips.innerHTML = "";
       list.innerHTML = "";
       empty.classList.remove("hidden");
       liveBox.classList.add("hidden");
+      liveDraft.replaceChildren();
       state.lastListKey = "";
       state.renderedThreadId = "";
       state.renderedMode = "";
@@ -575,6 +530,7 @@
       );
     }
     if (meta.model) chipItems.push(`<span class="chip" title="模型">${esc(meta.model)}</span>`);
+    if (meta.effort) chipItems.push(`<span class="chip" title="思考强度">${esc(meta.effort)}</span>`);
     if (meta.sandbox) chipItems.push(`<span class="chip" title="沙箱">${esc(meta.sandbox)}</span>`);
     chips.innerHTML = chipItems.join("");
 
@@ -645,12 +601,7 @@
         appendedNew = true;
       } else {
         // Save open <details> under the PREVIOUSLY rendered thread ID (never attribute to newly switched thread)
-        const prevTid = state.renderedThreadId || meta.threadId;
-        for (const det of list.querySelectorAll("details[data-msg-id]")) {
-          const key = `${prevTid}:${det.dataset.msgId}`;
-          if (det.open) state.openDetails.add(key);
-          else state.openDetails.delete(key);
-        }
+        rememberOpenDetails(list);
         const activeEl = document.activeElement;
         const focusedExpandId =
           wasSameThread &&
@@ -731,50 +682,6 @@
     }
   }
 
-  // ---------- Polling ----------
-  async function poll(force = false) {
-    const mySeq = ++state.reqSeq;
-    const reqThreadId = state.selectedThreadId;
-    const reqEtag = force ? "" : state.etag;
-
-    try {
-      const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
-      const apiUrl = new URL("api/state", window.location.href);
-      const res = await f(apiUrl.pathname, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          threadId: reqThreadId || undefined,
-          etag: reqEtag || undefined,
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status} (${apiUrl.pathname})`);
-      const payload = await res.json();
-      // Discard out-of-order responses after rapid session switching or manual refresh
-      if (mySeq !== state.reqSeq) return;
-      if (payload.unchanged) return;
-      state.etag = payload.etag || "";
-      state.data = payload;
-      if (!state.selectedThreadId && payload.activeThreadId) {
-        state.selectedThreadId = payload.activeThreadId;
-      }
-      renderSessions(payload.sessions || [], payload.activeThreadId);
-      renderActive(payload);
-    } catch (err) {
-      if (mySeq !== state.reqSeq) return;
-      showDiagError(err?.message || err);
-    }
-  }
-
-  function schedulePoll() {
-    clearTimeout(state.timer);
-    const delay = document.hidden ? 6000 : POLL_MS;
-    state.timer = setTimeout(async () => {
-      await poll(false);
-      schedulePoll();
-    }, delay);
-  }
-
   // ---------- Events ----------
   function syncModeButtons() {
     for (const btn of $("detail-mode").querySelectorAll(".seg-btn")) {
@@ -811,7 +718,7 @@
       e.preventDefault();
       if (!state.sessionMenuOpen) {
         const idx = e.key === "ArrowUp" ? state.sessions.length - 1 : 0;
-        openSessionMenu(state.selectedThreadId || state.sessions[idx]?.threadId || null);
+        openSessionMenu(state.data?.activeThreadId || state.sessions[idx]?.threadId || null);
       }
     }
   });
@@ -880,10 +787,7 @@
     if (state.sessionMenuOpen) closeSessionMenu(false);
   });
 
-  $("refresh-btn").addEventListener("click", () => {
-    state.etag = "";
-    poll(true);
-  });
+  $("refresh-btn").addEventListener("click", refresh);
 
   const scroller = $("chat-scroll");
   const scrollBtn = $("scroll-bottom-btn");
@@ -1102,13 +1006,18 @@
     ro.observe(scroller);
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) poll(false);
-    schedulePoll();
-  });
-
-  (async () => {
-    await poll(true);
-    schedulePoll();
-  })();
-})();
+  return (data, reset = false) => {
+    if (reset) {
+      renderActive({ active: null });
+      state.openDetails.clear();
+      state.expandedBubbles.clear();
+    }
+    state.data = data;
+    if (state.renderedThreadId !== data.active?.meta.threadId) {
+      closeSessionMenu(false);
+      state.stickToBottom = true;
+    }
+    renderSessions(data.sessions, data.activeThreadId);
+    renderActive(data);
+  };
+}

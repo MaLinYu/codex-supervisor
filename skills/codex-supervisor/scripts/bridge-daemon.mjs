@@ -32,6 +32,11 @@ import {
   parseWaitRequestParams,
   parseWatchdogEnvSec,
 } from "./watchdog-core.mjs";
+import {
+  cleanPathPrefix,
+  formatSubagentLabels,
+  parseSessionSource,
+} from "./session-source.mjs";
 
 const RAW_STATE_DIR = path.resolve(process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor"));
 
@@ -640,26 +645,115 @@ let shuttingDown = false;
 let codexProc = null;
 let codexReady = false;
 let codexInitInfo = null;
+let codexConnGen = 0;
+let activeCodexConn = null;
+let activeAdmissionOps = 0;
 let rpcNextId = 1;
 const pendingRpc = new Map();
 
 let serverReqNextSeq = 1;
 let nextOwnerGen = 1;
+let nextRoutingGen = 1;
 let nextNotifId = 1;
 let nextBatchSeq = 1;
 let globalBgTimerGen = 0;
 let nextAlertSeq = 1;
 let inboxRotateOffset = 0;
 const pendingServerRequests = new Map(); // reqId (string `${INSTANCE_ID}:${seq}`) -> entry
+const upstreamRequests = new Map(); // `${connGen}:${typeof rpcId}:${String(rpcId)}` -> active lifecycle entry
+// Exact per-connection terminal rpcId dedup (zero silent eviction):
+// contiguous non-negative integer ids compress into watermark; non-contiguous/string ids stay in Set up to hard cap -> fail connection cleanly
+let finishedIntWatermark = -1;
+const finishedIntAbove = new Set();
+const finishedOtherReqKeys = new Set();
 const threads = new Map(); // threadId -> ThreadState
 const threadOwners = new Map(); // threadId -> { ownerConversationId, ownerGen } (preserved across idle eviction)
-const evictedThreadSeq = new Map(); // threadId -> last nextSeq before idle eviction
+const threadRoutingGen = new Map(); // threadId -> monotonic routing generation bumped on revocation
+const threadIdentities = new Map(); // threadId -> lightweight identity preserved across eviction
+const evictedThreadMeta = new Map(); // threadId -> { nextSeq, evictedBefore, startedTurnIds, completedTurnIds, supersededTurnIds, lastTurnId, status, updatedAt, updatedAtIso, cwd, model, effort, name }
+const coldEvictedThreads = new Map(); // threadId -> { minNextSeq, startedTurnIds, completedTurnIds, supersededTurnIds }
+const admissionDroppedLifecycle = new Map(); // threadId -> tsMs (preserved across whole-bucket eviction/TTL)
+const pendingThreadBuffers = new Map(); // uncommitted threadId -> { items, bytes, createdAt, droppedTurnLifecycle, timer, sourceHint, threadSnapshot }
+let pendingBufferTotalBytes = 0;
+const subagentSpawnHints = new Map(); // childThreadId -> { parentThreadId, prompt, model, effort, agentPath, agentNickname, agentRole, parentTurnId, itemId }
+const seenSubagentPrompts = new Set(); // bounded `${parentTurnId}:${itemId}:${childId}`
 const threadLocks = new Map(); // threadId -> Promise chain
 const activeBatches = new Map(); // batchId -> { batchId, instanceId, conversationId, expiresAt, entries }
 const convFlagCache = new Map(); // conversationId -> { unread: boolean, active: boolean }
 const flagDirty = new Set(); // Set<conversationId> whose disk flag sync failed
 const convNudgeState = new Map(); // conversationId -> { signature: string, lastNudgeAt: number }
 let flagRetryLogLastMs = 0;
+
+const PENDING_BUF_TTL_MS = Math.max(1000, Number(process.env.CODEX_BRIDGE_PENDING_BUF_TTL_MS || 35_000));
+const PENDING_BUF_MAX_THREADS = Math.max(2, Number(process.env.CODEX_BRIDGE_PENDING_BUF_MAX_THREADS || 256));
+const PENDING_BUF_MAX_ITEMS_PER_THREAD = 128;
+const PENDING_BUF_MAX_BYTES_PER_THREAD = Math.max(512, Number(process.env.CODEX_BRIDGE_PENDING_BUF_MAX_BYTES_PER_THREAD || 256 * 1024));
+const PENDING_BUF_MAX_TOTAL_BYTES = Math.max(1024, Number(process.env.CODEX_BRIDGE_PENDING_BUF_MAX_TOTAL_BYTES || 2 * 1024 * 1024));
+const EARLY_REQ_TIMEOUT_MS = Math.max(200, Number(process.env.CODEX_BRIDGE_EARLY_REQ_TIMEOUT_MS || 12_000));
+const CANCEL_WRITE_TIMEOUT_MS = Math.max(200, Number(process.env.CODEX_BRIDGE_CANCEL_WRITE_TIMEOUT_MS || 5_000));
+const MAX_SUBAGENT_DEPTH = 8;
+const MAX_EVICTED_META = Math.max(1, Number(process.env.CODEX_BRIDGE_MAX_EVICTED_META || 1000));
+const MAX_FINISHED_UPSTREAM_SPARSE = 50_000;
+const MAX_SUBAGENT_HINTS = 500;
+const MAX_SEEN_SUBAGENT_PROMPTS = 1000;
+
+function makeUpstreamReqKey(connGen, rpcId) {
+  return `${connGen}:${typeof rpcId}:${String(rpcId)}`;
+}
+
+function resetFinishedUpstreamDedup() {
+  finishedIntWatermark = -1;
+  finishedIntAbove.clear();
+  finishedOtherReqKeys.clear();
+}
+
+function isUpstreamReqFinished(connGen, rpcId) {
+  if (connGen !== codexConnGen) return true;
+  if (typeof rpcId === "number" && Number.isSafeInteger(rpcId) && rpcId >= 0) {
+    if (rpcId <= finishedIntWatermark) return true;
+    return finishedIntAbove.has(rpcId);
+  }
+  return finishedOtherReqKeys.has(makeUpstreamReqKey(connGen, rpcId));
+}
+
+function recordUpstreamReqFinished(connGen, rpcId) {
+  if (connGen !== codexConnGen) return;
+  if (typeof rpcId === "number" && Number.isSafeInteger(rpcId) && rpcId >= 0) {
+    if (rpcId <= finishedIntWatermark) return;
+    if (rpcId === finishedIntWatermark + 1) {
+      finishedIntWatermark = rpcId;
+      while (finishedIntAbove.has(finishedIntWatermark + 1)) {
+        finishedIntWatermark += 1;
+        finishedIntAbove.delete(finishedIntWatermark);
+      }
+    } else {
+      finishedIntAbove.add(rpcId);
+    }
+  } else {
+    finishedOtherReqKeys.add(makeUpstreamReqKey(connGen, rpcId));
+  }
+  if (finishedIntAbove.size + finishedOtherReqKeys.size > MAX_FINISHED_UPSTREAM_SPARSE) {
+    if (codexReady && !shuttingDown) {
+      handleAppServerWriteFailure("Upstream request dedup table capacity exceeded", connGen);
+    }
+  }
+}
+
+function finalizeUpstreamRequest(uEntry, finalState = "finished") {
+  if (!uEntry) return;
+  if (uEntry.timer) {
+    clearTimeout(uEntry.timer);
+    uEntry.timer = null;
+  }
+  uEntry.replyClaimed = true;
+  uEntry.state = finalState;
+  uEntry.params = null;
+  uEntry.pendingEntry = null;
+  if (upstreamRequests.get(uEntry.reqKey) === uEntry) {
+    upstreamRequests.delete(uEntry.reqKey);
+  }
+  recordUpstreamReqFinished(uEntry.connGen, uEntry.rpcId);
+}
 
 function parseOptionalConversationId(val) {
   if (val === undefined || val === null || val === "") return null;
@@ -1304,33 +1398,54 @@ function withThreadLock(threadId, fn) {
   return next;
 }
 
-function getThreadState(threadId) {
+function getThreadState(threadId, { recoverCold = false } = {}) {
   let st = threads.get(threadId);
   if (!st) {
     const logPath = path.join(LOGS_DIR, `${threadId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
-    const savedOwner = threadOwners.get(threadId);
-    const ownerGen = savedOwner?.ownerGen ?? 0;
+    const ident = threadIdentities.get(threadId) || null;
+    const isSubagent = ident?.kind === "managed_subagent";
+    const savedOwner = isSubagent ? null : threadOwners.get(threadId);
+    const ownerGen = isSubagent ? 0 : (savedOwner?.ownerGen ?? 0);
+    const evMeta = evictedThreadMeta.get(threadId) || null;
+    const coldRec = coldEvictedThreads.get(threadId) || null;
+    if (coldRec && recoverCold) {
+      coldEvictedThreads.delete(threadId);
+    }
+    const baseNextSeq = evMeta?.nextSeq || coldRec?.minNextSeq || 1;
+    const restoredStarted = evMeta?.startedTurnIds || coldRec?.startedTurnIds || null;
+    const restoredCompleted = evMeta?.completedTurnIds || coldRec?.completedTurnIds || null;
+    const restoredSuperseded = evMeta?.supersededTurnIds || coldRec?.supersededTurnIds || null;
+    const nowMs = Date.now();
     st = {
       threadId,
-      ownerConversationId: savedOwner?.ownerConversationId ?? null,
+      ownerConversationId: isSubagent ? null : (savedOwner?.ownerConversationId ?? null),
       ownerGen,
-      name: null,
-      cwd: null,
-      model: null,
-      effort: null,
+      isSubagent,
+      parentThreadId: ident?.parentThreadId ?? null,
+      rootParentThreadId: ident?.rootParentThreadId ?? null,
+      depth: ident?.depth ?? (isSubagent ? 1 : 0),
+      agentPath: ident?.agentPath ?? null,
+      agentNickname: ident?.agentNickname ?? null,
+      agentRole: ident?.agentRole ?? null,
+      subagentKind: ident?.subagentKind ?? null,
+      observationIncomplete: Boolean(ident?.observationIncomplete),
+      name: ident?.name ?? evMeta?.name ?? null,
+      cwd: ident?.cwd ?? evMeta?.cwd ?? null,
+      model: ident?.model ?? evMeta?.model ?? null,
+      effort: ident?.effort ?? evMeta?.effort ?? null,
       activeTurnModel: null,
       activeTurnEffort: null,
       hasUnobservedActiveTurn: false,
-      sandbox: null,
-      approvalPolicy: null,
-      status: "idle", // idle | running | waiting_input | error
+      sandbox: ident?.sandbox ?? null,
+      approvalPolicy: ident?.approvalPolicy ?? null,
+      status: evMeta?.status === "error" ? "error" : "idle", // idle | running | waiting_input | error
       activeTurnId: null,
-      lastTurnId: null,
+      lastTurnId: evMeta?.lastTurnId ?? null,
       turnEpoch: 0,
-      startedTurnIds: new Set(),
-      turnStartedEventEmitted: new Set(),
-      completedTurnIds: new Set(),
-      supersededTurnIds: new Set(),
+      startedTurnIds: restoredStarted ? new Set(restoredStarted) : new Set(),
+      turnStartedEventEmitted: restoredStarted ? new Set(restoredStarted) : new Set(),
+      completedTurnIds: restoredCompleted ? new Set(restoredCompleted) : new Set(),
+      supersededTurnIds: restoredSuperseded ? new Set(restoredSuperseded) : new Set(),
       turnRunningSinceMonoMs: 0,
       lastProgressMonoMs: 0,
       lastProgressTurnId: null,
@@ -1360,8 +1475,9 @@ function getThreadState(threadId) {
       lastPlan: null,
       lastDiffStats: null,
       lastTokenUsage: null,
-      nextSeq: evictedThreadSeq.get(threadId) || 1,
-      evictedBefore: evictedThreadSeq.has(threadId),
+      nextSeq: baseNextSeq,
+      evictedBefore: Boolean(evMeta || coldRec),
+      coldGapBeforeSeq: coldRec ? baseNextSeq : 0,
       events: [],
       hookNotifications: [],
       overflowTotal: 0,
@@ -1370,7 +1486,8 @@ function getThreadState(threadId) {
       waiters: new Set(),
       watchdog: createWatchdogState(null, ownerGen),
       logPath,
-      updatedAt: Date.now(),
+      updatedAt: evMeta?.updatedAt || nowMs,
+      updatedAtIso: evMeta?.updatedAtIso || ident?.updatedAtIso || new Date(nowMs).toISOString(),
     };
     threads.set(threadId, st);
   }
@@ -1567,6 +1684,7 @@ function scheduleBgWatchdog(st) {
 }
 
 function rescheduleBgWatchdog(st) {
+  if (st?.isSubagent) return;
   scheduleBgWatchdog(st);
 }
 
@@ -1708,6 +1826,10 @@ function formatCursor(seq) {
 function detectCursorGap(st, afterSeq, provided, instanceMismatch) {
   if (instanceMismatch) {
     return { cursorGap: true, cursorGapReason: "daemon_restarted" };
+  }
+  // Old pre-cold-eviction cursors trigger cursor_gap, while fresh cursors issued after recovery work normally
+  if (provided && st.coldGapBeforeSeq && afterSeq < st.coldGapBeforeSeq - 1) {
+    return { cursorGap: true, cursorGapReason: "thread_evicted" };
   }
   const earliest = st.events.length > 0 ? st.events[0].seq : st.nextSeq;
   if (provided && afterSeq < earliest - 1) {
@@ -2101,12 +2223,15 @@ function resolveWaiter(st, waiter, timedOut = false, requestedTimeoutReason = "m
 
 function pushEvent(threadId, level, kind, turnId, data) {
   const st = getThreadState(threadId);
-  st.updatedAt = Date.now();
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  st.updatedAt = nowMs;
+  st.updatedAtIso = nowIso;
   const prevHead = st.nextSeq - 1;
   const ev = {
     seq: st.nextSeq++,
-    ts: new Date().toISOString(),
-    tsMs: Date.now(),
+    ts: nowIso,
+    tsMs: nowMs,
     level,
     kind,
     turnId: turnId || st.activeTurnId || st.lastTurnId || null,
@@ -2118,8 +2243,18 @@ function pushEvent(threadId, level, kind, turnId, data) {
   }
   appendThreadLog(st, { kind: `event:${kind}`, level, turnId: ev.turnId, data });
 
+  // Strict subagent notification isolation (P0 #3):
+  // Keep transcript/event log persistence for offline sidecar rendering, but NEVER enqueue
+  // Hook/Inbox notifications, wake waiters, arm watchdogs, or flip conversation flags.
+  if (st.isSubagent) {
+    return ev;
+  }
+
+  // R6 P1 #1: Gate Hook notification enqueueing on verified root identity so provisional observation-only roots
+  // NEVER enter the shared Hook/Inbox queue or evict verified-root notifications at MAX_GLOBAL_NOTIFS!
+  const isProvisionalRoot = threadIdentities.get(threadId)?.sourceVerified === false;
   // Invariant 1: ALWAYS record target critical notifications first, even when eligible waiters exist
-  if (level === "critical" && HOOK_NOTIFICATION_KINDS.has(kind)) {
+  if (!isProvisionalRoot && level === "critical" && HOOK_NOTIFICATION_KINDS.has(kind)) {
     enqueueHookNotification(st, ev);
   }
 
@@ -2161,6 +2296,9 @@ function prunePendingRequestsForThread(threadId, turnId = null) {
     if (turnId !== null && r.turnId !== turnId) continue;
     r.retired = true;
     pendingServerRequests.delete(reqId);
+    if (r.upstreamEntry) {
+      finalizeUpstreamRequest(r.upstreamEntry, "finished");
+    }
     removed = true;
   }
   if (removed) {
@@ -2190,14 +2328,98 @@ function buildCancelReplyForRequest(entry, reasonText = "Turn superseded or stal
   return { error: { code: -32000, message: reasonText } };
 }
 
+function handleAppServerWriteFailure(reason, connGen = codexConnGen) {
+  logDaemon(`App-server bounded write failed: ${reason}`);
+  failAllPendingAndWaiters(reason, { connGen });
+  try {
+    codexProc?.kill();
+  } catch {}
+  if (!shuttingDown) {
+    setTimeout(() => cleanupAndExit(1), 150);
+  }
+}
+
+function sendJsonRpcBounded(payload, timeoutMs = CANCEL_WRITE_TIMEOUT_MS) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(`App-server stdin write timeout (${timeoutMs}ms)`);
+      err.code = "WRITE_TIMEOUT";
+      reject(err);
+    }, timeoutMs);
+    sendJsonRpcAsync(payload)
+      .then(() => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      })
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function sendRawUpstreamReplyOnce(upstreamEntry, payload, label = "reply") {
+  if (!upstreamEntry) return false;
+  if (upstreamEntry.replyClaimed || upstreamEntry.state === "resolved" || upstreamEntry.state === "finished") {
+    return false;
+  }
+  upstreamEntry.replyClaimed = true;
+  upstreamEntry.state = "reply_claimed";
+  if (upstreamEntry.timer) {
+    clearTimeout(upstreamEntry.timer);
+    upstreamEntry.timer = null;
+  }
+  if (upstreamEntry.pendingEntry) {
+    upstreamEntry.pendingEntry.replyClaimed = true;
+  }
+  const capturedEntry = upstreamEntry;
+  const capturedConnGen = upstreamEntry.connGen;
+  sendJsonRpcBounded(payload, CANCEL_WRITE_TIMEOUT_MS)
+    .then(() => {
+      finalizeUpstreamRequest(capturedEntry, "finished");
+    })
+    .catch((e) => {
+      finalizeUpstreamRequest(capturedEntry, "finished");
+      // Bounded write failure/timeout with uncertain delivery: fail connection rather than risking duplicate reply
+      if (capturedConnGen === codexConnGen && codexReady && !shuttingDown) {
+        handleAppServerWriteFailure(`Failed to send ${label} rpcId=${capturedEntry.rpcId}: ${e.message}`, capturedConnGen);
+      } else {
+        logDaemon(`Failed to send ${label} rpcId=${capturedEntry.rpcId}: ${e.message}`);
+      }
+    });
+  return true;
+}
+
 function sendCancelReplyOnce(entry, reasonText) {
+  const upstream = entry?.upstreamEntry || (entry?.reqKey ? entry : null);
+  if (upstream) {
+    const reply = buildCancelReplyForRequest(entry, reasonText);
+    const payload = reply.error
+      ? { jsonrpc: "2.0", id: entry.rpcId, error: reply.error }
+      : { jsonrpc: "2.0", id: entry.rpcId, result: reply.result };
+    return sendRawUpstreamReplyOnce(upstream, payload, "cancel reply");
+  }
   if (entry.replyClaimed) return false;
   entry.replyClaimed = true;
   const reply = buildCancelReplyForRequest(entry, reasonText);
   const payload = reply.error
     ? { jsonrpc: "2.0", id: entry.rpcId, error: reply.error }
     : { jsonrpc: "2.0", id: entry.rpcId, result: reply.result };
-  sendJsonRpcAsync(payload).catch((e) => logDaemon(`Failed to send cancel reply rpcId=${entry.rpcId}: ${e.message}`));
+  const capturedConnGen = codexConnGen;
+  sendJsonRpcBounded(payload, CANCEL_WRITE_TIMEOUT_MS).catch((e) => {
+    if (capturedConnGen === codexConnGen && codexReady && !shuttingDown) {
+      handleAppServerWriteFailure(`Failed to send cancel reply rpcId=${entry.rpcId}: ${e.message}`, capturedConnGen);
+    } else {
+      logDaemon(`Failed to send cancel reply rpcId=${entry.rpcId}: ${e.message}`);
+    }
+  });
   return true;
 }
 
@@ -2264,6 +2486,21 @@ function buildCompactSummary(st) {
     threadId: st.threadId,
     ownerConversationId: st.ownerConversationId,
     ownerGen: st.ownerGen,
+    isSubagent: Boolean(st.isSubagent),
+    ...(threadIdentities.get(st.threadId)?.sourceVerified === false ? { sourceVerified: false } : {}),
+    ...(st.isSubagent
+      ? {
+          parentThreadId: st.parentThreadId || null,
+          rootParentThreadId: st.rootParentThreadId || st.parentThreadId || null,
+          depth: st.depth || 1,
+          agentPath: st.agentPath || null,
+          agentNickname: st.agentNickname || null,
+          agentRole: st.agentRole || null,
+          subagentKind: st.subagentKind || "thread_spawn",
+        }
+      : {}),
+    ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
+    ...(st.hasUnobservedActiveTurn ? { hasUnobservedActiveTurn: true } : {}),
     name: st.name,
     cwd: st.cwd,
     model: st.model,
@@ -2302,7 +2539,119 @@ function buildCompactSummary(st) {
     unackedNotificationsCount: st.hookNotifications.filter((n) => n.ownerGen === st.ownerGen && !n.retired).length,
     unreportedOverflowCount: Math.max(0, st.overflowTotal - st.overflowAckedThrough),
     nextCursor: formatCursor(st.nextSeq - 1),
+    updatedAt: st.updatedAtIso || new Date(st.updatedAt || Date.now()).toISOString(),
     logPath: st.logPath,
+  };
+}
+
+function buildReadOnlyThreadStatus(threadId) {
+  const live = threads.get(threadId);
+  if (live) {
+    return {
+      instanceId: INSTANCE_ID,
+      found: true,
+      summary: buildCompactSummary(live),
+      pendingRequests: listPendingRequests(threadId),
+    };
+  }
+  const ident = threadIdentities.get(threadId) || null;
+  const evMeta = evictedThreadMeta.get(threadId) || null;
+  const coldRec = coldEvictedThreads.get(threadId) || null;
+  const owner = threadOwners.get(threadId) || null;
+  const logPath = path.join(LOGS_DIR, `${threadId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
+  if (ident && (ident.kind === "managed_root" || ident.kind === "managed_subagent")) {
+    const isSub = ident.kind === "managed_subagent";
+    return {
+      instanceId: INSTANCE_ID,
+      found: true,
+      evicted: true,
+      ...(coldRec ? { coldEvicted: true } : {}),
+      summary: {
+        threadId,
+        ownerConversationId: isSub ? null : (owner?.ownerConversationId ?? null),
+        ownerGen: isSub ? 0 : (owner?.ownerGen ?? 0),
+        isSubagent: isSub,
+        ...(isSub
+          ? {
+              parentThreadId: ident.parentThreadId || null,
+              rootParentThreadId: ident.rootParentThreadId || ident.parentThreadId || null,
+              depth: ident.depth || 1,
+              agentPath: ident.agentPath || null,
+              agentNickname: ident.agentNickname || null,
+              agentRole: ident.agentRole || null,
+              subagentKind: ident.subagentKind || "thread_spawn",
+            }
+          : {}),
+        name: ident.name ?? evMeta?.name ?? null,
+        cwd: ident.cwd ?? evMeta?.cwd ?? null,
+        model: ident.model ?? evMeta?.model ?? null,
+        effort: ident.effort ?? evMeta?.effort ?? null,
+        sandbox: ident.sandbox ?? null,
+        approvalPolicy: ident.approvalPolicy ?? null,
+        status: evMeta?.status === "error" ? "error" : "idle",
+        activeTurnId: null,
+        lastTurnId: evMeta?.lastTurnId ?? null,
+        silentSec: null,
+        lastActivityTurnId: null,
+        lastActivityKind: null,
+        lastActivityAt: null,
+        lastError: null,
+        lastMessage: "",
+        inFlightDraft: "",
+        inFlightDraftItemIds: [],
+        turnFiles: [],
+        turnCommandsCount: 0,
+        recentCommands: [],
+        lastPlan: null,
+        lastDiffStats: null,
+        lastTokenUsage: null,
+        unackedNotificationsCount: 0,
+        unreportedOverflowCount: 0,
+        nextCursor: formatCursor((evMeta?.nextSeq || coldRec?.minNextSeq || 1) - 1),
+        updatedAt: evMeta?.updatedAtIso || ident.updatedAtIso || null,
+        logPath,
+      },
+      pendingRequests: [],
+    };
+  }
+  return {
+    instanceId: INSTANCE_ID,
+    found: false,
+    summary: {
+      threadId,
+      ownerConversationId: null,
+      ownerGen: 0,
+      isSubagent: false,
+      name: null,
+      cwd: null,
+      model: null,
+      effort: null,
+      sandbox: null,
+      approvalPolicy: null,
+      status: "idle",
+      activeTurnId: null,
+      lastTurnId: null,
+      silentSec: null,
+      lastActivityTurnId: null,
+      lastActivityKind: null,
+      lastActivityAt: null,
+      lastError: null,
+      lastMessage: "",
+      inFlightDraft: "",
+      inFlightDraftItemIds: [],
+      turnFiles: [],
+      turnCommandsCount: 0,
+      recentCommands: [],
+      lastPlan: null,
+      lastDiffStats: null,
+      lastTokenUsage: null,
+      unackedNotificationsCount: 0,
+      unreportedOverflowCount: 0,
+      nextCursor: formatCursor(0),
+      updatedAt: null,
+      logPath,
+    },
+    pendingRequests: [],
   };
 }
 
@@ -2460,43 +2809,1002 @@ function ensureTurnStarted(st, turnId, { source = "notification", emitEvent = fa
   return true;
 }
 
+// ---------- Thread Admission, Pending Event Buffer & Subagent Lifecycle ----------
+function clearPendingBufferTimer(buf) {
+  if (buf?.timer) {
+    clearTimeout(buf.timer);
+    buf.timer = null;
+  }
+}
+
+function estimatePayloadBytes(obj) {
+  try {
+    return Buffer.byteLength(JSON.stringify(obj), "utf8");
+  } catch {
+    return 256;
+  }
+}
+
+function trimThreadSnapshot(th) {
+  if (!th || typeof th !== "object") return null;
+  return {
+    id: typeof th.id === "string" ? th.id.slice(0, 128) : null,
+    cwd: typeof th.cwd === "string" ? th.cwd.slice(0, 512) : null,
+    model: typeof th.model === "string" ? th.model.slice(0, 128) : null,
+    name: typeof th.name === "string" ? th.name.slice(0, 256) : null,
+    status: th.status?.type ? { type: String(th.status.type).slice(0, 64) } : null,
+  };
+}
+
+function setPendingBufferMetadata(buf, parsedSource, rawThread) {
+  if (!buf) return false;
+  const snap = trimThreadSnapshot(rawThread);
+  const prevBytes = buf.metaBytes || 0;
+  const nextBytes = estimatePayloadBytes({ sourceHint: parsedSource, threadSnapshot: snap });
+  const nextBufBytes = Math.max(0, buf.bytes - prevBytes) + nextBytes;
+  const nextTotalBytes = Math.max(0, pendingBufferTotalBytes - prevBytes) + nextBytes;
+  // Enforce per-thread and global byte budgets BEFORE storing metadata
+  if (nextBufBytes > PENDING_BUF_MAX_BYTES_PER_THREAD || nextTotalBytes > PENDING_BUF_MAX_TOTAL_BYTES) {
+    return false;
+  }
+  buf.sourceHint = parsedSource;
+  buf.threadSnapshot = snap;
+  buf.metaBytes = nextBytes;
+  buf.bytes = nextBufBytes;
+  pendingBufferTotalBytes = nextTotalBytes;
+  return true;
+}
+
+function recordAdmissionDroppedLifecycle(threadId) {
+  if (!threadId) return;
+  admissionDroppedLifecycle.set(threadId, Date.now());
+  if (admissionDroppedLifecycle.size > 1000) {
+    const oldest = admissionDroppedLifecycle.keys().next().value;
+    admissionDroppedLifecycle.delete(oldest);
+  }
+}
+
+function consumeAdmissionDroppedLifecycle(threadId) {
+  const ts = admissionDroppedLifecycle.get(threadId);
+  if (ts === undefined) return false;
+  admissionDroppedLifecycle.delete(threadId);
+  return Date.now() - ts < 120_000;
+}
+
+function getOrCreatePendingBuffer(threadId, { forResume = false } = {}) {
+  let buf = pendingThreadBuffers.get(threadId);
+  if (!buf) {
+    if (pendingThreadBuffers.size >= PENDING_BUF_MAX_THREADS) {
+      let evicted = false;
+      for (const [oldTid, oldBuf] of pendingThreadBuffers.entries()) {
+        if (oldBuf.reservedByResume) continue;
+        discardPendingBuffer(oldTid, "buffer_capacity_evicted");
+        evicted = true;
+        break;
+      }
+      if (!evicted) {
+        if (forResume) {
+          const err = new Error("Pending thread admission buffer is at capacity; retry resume shortly.");
+          err.statusCode = 503;
+          throw err;
+        }
+        return null;
+      }
+    }
+    buf = {
+      threadId,
+      items: [],
+      bytes: 0,
+      metaBytes: 0,
+      createdAt: Date.now(),
+      droppedTurnLifecycle: false,
+      timer: null,
+      sourceHint: null,
+      threadSnapshot: null,
+      reservedByResume: false,
+    };
+    buf.timer = setTimeout(() => {
+      if (pendingThreadBuffers.get(threadId) !== buf) return;
+      if (buf.reservedByResume) {
+        return;
+      }
+      discardPendingBuffer(threadId, "pending_buffer_ttl_expired");
+    }, PENDING_BUF_TTL_MS);
+    buf.timer.unref?.();
+    pendingThreadBuffers.set(threadId, buf);
+  }
+  return buf;
+}
+
+function discardPendingBuffer(threadId, reason = "ignored") {
+  const buf = pendingThreadBuffers.get(threadId);
+  if (!buf) return;
+  clearPendingBufferTimer(buf);
+  pendingBufferTotalBytes = Math.max(0, pendingBufferTotalBytes - buf.bytes);
+  pendingThreadBuffers.delete(threadId);
+
+  const isLossReason = reason === "buffer_capacity_evicted" || reason === "pending_buffer_ttl_expired";
+  if (isLossReason) {
+    const hadLifecycle =
+      buf.droppedTurnLifecycle ||
+      buf.items.some(
+        (it) =>
+          it.kind === "notification" &&
+          (it.msg?.method === "turn/started" || it.msg?.method === "turn/completed")
+      );
+    if (hadLifecycle) {
+      recordAdmissionDroppedLifecycle(threadId);
+    }
+  }
+
+  for (const item of buf.items) {
+    if (item.kind === "request" && item.upstreamEntry) {
+      sendCancelReplyOnce(item.upstreamEntry, `Thread request rejected (${reason})`);
+    }
+  }
+}
+
+function enqueuePendingItem(threadId, item) {
+  const isTurnLifecycle =
+    item.kind === "notification" &&
+    (item.msg?.method === "turn/started" || item.msg?.method === "turn/completed");
+  const buf = getOrCreatePendingBuffer(threadId);
+  if (!buf) {
+    if (isTurnLifecycle) recordAdmissionDroppedLifecycle(threadId);
+    if (item.kind === "request" && item.upstreamEntry) {
+      sendCancelReplyOnce(item.upstreamEntry, "Pending thread buffer full");
+    }
+    return false;
+  }
+  const itemBytes = estimatePayloadBytes(item.msg || {});
+  if (
+    buf.items.length >= PENDING_BUF_MAX_ITEMS_PER_THREAD ||
+    buf.bytes + itemBytes > PENDING_BUF_MAX_BYTES_PER_THREAD ||
+    pendingBufferTotalBytes + itemBytes > PENDING_BUF_MAX_TOTAL_BYTES
+  ) {
+    if (isTurnLifecycle) {
+      buf.droppedTurnLifecycle = true;
+    }
+    if (item.kind === "request" && item.upstreamEntry) {
+      sendCancelReplyOnce(item.upstreamEntry, "Pending thread buffer overflow");
+    }
+    return false;
+  }
+  buf.items.push(item);
+  buf.bytes += itemBytes;
+  pendingBufferTotalBytes += itemBytes;
+  return true;
+}
+
+function resolveManagedRootForChild(parentThreadId, childThreadId = null) {
+  if (!parentThreadId || typeof parentThreadId !== "string") return { status: "ignored" };
+  const visited = new Set();
+  if (childThreadId) visited.add(childThreadId);
+  let curr = parentThreadId;
+  let depth = 1;
+  while (curr && depth <= MAX_SUBAGENT_DEPTH) {
+    if (visited.has(curr)) return { status: "ignored" }; // cycle detected
+    visited.add(curr);
+    const ident = threadIdentities.get(curr);
+    if (ident) {
+      if (ident.kind === "managed_root") {
+        // R5 P1 #1: Defer descendant attachment while root identity is still provisional (unverified source)
+        if (ident.sourceVerified === false) {
+          return { status: "pending" };
+        }
+        return { status: "managed", rootParentThreadId: curr, depth };
+      }
+      if (ident.kind === "managed_subagent") {
+        if (ident.rootParentThreadId) {
+          const rootIdent = threadIdentities.get(ident.rootParentThreadId);
+          if (rootIdent?.kind === "managed_root" && rootIdent.sourceVerified !== false) {
+            const totalDepth = (ident.depth || 1) + depth;
+            if (totalDepth > MAX_SUBAGENT_DEPTH) return { status: "ignored" };
+            return { status: "managed", rootParentThreadId: ident.rootParentThreadId, depth: totalDepth };
+          }
+        }
+        curr = ident.parentThreadId;
+        depth += 1;
+        continue;
+      }
+      if (ident.kind === "ignored") {
+        return { status: "ignored" };
+      }
+    }
+    const hint = subagentSpawnHints.get(curr);
+    if (hint?.parentThreadId) {
+      curr = hint.parentThreadId;
+      depth += 1;
+      continue;
+    }
+    const pbuf = pendingThreadBuffers.get(curr);
+    if (pbuf?.sourceHint?.kind === "subagent_spawn" && pbuf.sourceHint.parentThreadId) {
+      curr = pbuf.sourceHint.parentThreadId;
+      depth += 1;
+      continue;
+    }
+    if (pbuf?.sourceHint?.kind === "internal_ignored") {
+      return { status: "ignored" };
+    }
+    // Parent not yet known/committed
+    return { status: "pending" };
+  }
+  return { status: "ignored" };
+}
+
+function recordSubagentPromptOnce(st, hint) {
+  if (!st || !hint || !hint.prompt) return;
+  const dedupKey = `${hint.parentTurnId || ""}:${hint.itemId || ""}:${st.threadId}`;
+  if (seenSubagentPrompts.has(dedupKey)) return;
+  addBoundedSet(seenSubagentPrompts, dedupKey, MAX_SEEN_SUBAGENT_PROMPTS);
+  appendThreadLog(st, {
+    kind: "subagent_prompt",
+    parentThreadId: hint.parentThreadId || st.parentThreadId || null,
+    parentTurnId: hint.parentTurnId || null,
+    itemId: hint.itemId || null,
+    model: hint.model || st.model || null,
+    effort: hint.effort || st.effort || null,
+    prompt: hint.prompt,
+  });
+}
+
+function syncIdentityMetadata(st) {
+  const ident = threadIdentities.get(st.threadId);
+  if (!ident) return;
+  if (st.name) ident.name = st.name;
+  if (st.cwd) ident.cwd = st.cwd;
+  if (st.model) ident.model = st.model;
+  if (st.effort !== undefined) ident.effort = st.effort;
+  if (st.sandbox) ident.sandbox = st.sandbox;
+  if (st.approvalPolicy) ident.approvalPolicy = st.approvalPolicy;
+  if (st.agentPath) ident.agentPath = st.agentPath;
+  if (st.agentNickname) ident.agentNickname = st.agentNickname;
+  if (st.agentRole) ident.agentRole = st.agentRole;
+  ident.observationIncomplete = Boolean(st.observationIncomplete);
+  ident.updatedAtIso = st.updatedAtIso || new Date().toISOString();
+}
+
+function isSubagentOrIgnoredKind(kind) {
+  return kind === "managed_subagent" || kind === "unattached_subagent" || kind === "ignored";
+}
+
+function recordUnattachedSubagentIdentity(threadId, parentThreadId = null) {
+  const existing = threadIdentities.get(threadId);
+  if (existing?.kind === "managed_root" || existing?.kind === "managed_subagent") return;
+  // R3 P1 #2: Keep ONLY the minimal exclusion record outside the bounded pendingThreadBuffers byte budget.
+  // Optional metadata (agentPath/nickname/role/cwd/model/name) lives strictly in pendingThreadBuffers within budget.
+  const safeParent =
+    typeof parentThreadId === "string" && parentThreadId.length > 0 && parentThreadId.length <= 128
+      ? parentThreadId
+      : (existing?.parentThreadId || null);
+  threadIdentities.set(threadId, {
+    kind: "unattached_subagent",
+    parentThreadId: safeParent,
+    sourceKind: "subagent:thread_spawn",
+  });
+}
+
+function getThreadRoutingGen(threadId) {
+  return threadRoutingGen.get(threadId) || 0;
+}
+
+function bumpThreadRoutingGen(threadId) {
+  const next = nextRoutingGen++;
+  threadRoutingGen.set(threadId, next);
+  return next;
+}
+
+function appendRevocationLogIfExists(threadId, meta = {}) {
+  try {
+    const logPath = path.join(LOGS_DIR, `${threadId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
+    if (!fs.existsSync(logPath) && !threads.has(threadId)) return;
+    fs.mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 });
+    fs.appendFileSync(
+      logPath,
+      JSON.stringify({ ts: new Date().toISOString(), kind: "thread_meta", action: "revoke_provisional_root", ...meta }) + "\n",
+      { encoding: "utf8", mode: 0o600 }
+    );
+  } catch {}
+}
+
+function appendVerifyRootLogIfExists(threadId, sourceKind = "top_level") {
+  try {
+    const logPath = path.join(LOGS_DIR, `${threadId.replace(/[^a-zA-Z0-9_-]/g, "_")}.jsonl`);
+    if (!fs.existsSync(logPath) && !threads.has(threadId)) return;
+    fs.mkdirSync(LOGS_DIR, { recursive: true, mode: 0o700 });
+    fs.appendFileSync(
+      logPath,
+      JSON.stringify({
+        ts: new Date().toISOString(),
+        kind: "thread_meta",
+        action: "verify_root",
+        classification: "root",
+        sourceVerified: true,
+        sourceKind,
+      }) + "\n",
+      { encoding: "utf8", mode: 0o600 }
+    );
+  } catch {}
+}
+
+function reevaluateDescendantsOf(ancestorThreadId, reason = "Ancestor thread reclassified") {
+  const affected = new Set([ancestorThreadId]);
+  const descendants = [];
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const [tid, ident] of threadIdentities.entries()) {
+      if (affected.has(tid)) continue;
+      if (ident.kind !== "managed_subagent") continue;
+      if (affected.has(ident.parentThreadId) || affected.has(ident.rootParentThreadId)) {
+        affected.add(tid);
+        descendants.push(tid);
+        expanded = true;
+      }
+    }
+  }
+  for (const descTid of descendants) {
+    const descIdent = threadIdentities.get(descTid);
+    if (!descIdent || descIdent.kind !== "managed_subagent") continue;
+    const res = resolveManagedRootForChild(descIdent.parentThreadId, descTid);
+    if (res.status === "managed") {
+      descIdent.rootParentThreadId = res.rootParentThreadId;
+      descIdent.depth = res.depth;
+      const dst = threads.get(descTid);
+      if (dst) {
+        dst.rootParentThreadId = res.rootParentThreadId;
+        dst.depth = res.depth;
+      }
+      continue;
+    }
+    bumpThreadRoutingGen(descTid);
+    evictedThreadMeta.delete(descTid);
+    coldEvictedThreads.delete(descTid);
+    const dst = threads.get(descTid);
+    if (dst) {
+      retirePendingRequestsForTurn(descTid, null, reason);
+      cancelWatchdogTimers(dst, "cancelled", { reschedule: false });
+      threads.delete(descTid);
+    }
+    appendRevocationLogIfExists(descTid, {
+      classification: res.status === "ignored" ? "ignored" : "unattached_subagent",
+      isSubagent: true,
+      parentThreadId: descIdent.parentThreadId || null,
+      sourceVerified: true,
+    });
+    if (res.status === "ignored") {
+      threadIdentities.set(descTid, { kind: "ignored", sourceKind: "subagent:ancestor_revoked" });
+      discardPendingBuffer(descTid, "ancestor_revoked");
+    } else {
+      threadIdentities.delete(descTid);
+      recordUnattachedSubagentIdentity(descTid, descIdent.parentThreadId);
+    }
+  }
+}
+
+function revokeProvisionalRootRouting(threadId, reason = "Thread reclassified as non-root") {
+  bumpThreadRoutingGen(threadId);
+  threadOwners.delete(threadId);
+  evictedThreadMeta.delete(threadId);
+  coldEvictedThreads.delete(threadId);
+  const st = threads.get(threadId);
+  if (!st) return;
+  const oldOwner = st.ownerConversationId;
+  retirePendingRequestsForTurn(threadId, null, reason);
+  cancelWatchdogTimers(st, "cancelled", { reschedule: false });
+  st.hookNotifications = [];
+  st.overflowTotal = 0;
+  st.overflowAckedThrough = 0;
+  st.overflowUpdatedAtMs = 0;
+  st.ownerConversationId = null;
+  st.ownerGen = 0;
+  for (const w of Array.from(st.waiters)) {
+    cleanupWaiter(st, w);
+    try {
+      w.resolve({
+        wakeup: "turn_error",
+        nextCursor: formatCursor(st.nextSeq - 1),
+        error: reason,
+      });
+    } catch {}
+  }
+  if (oldOwner) refreshConversationFlags(oldOwner);
+}
+
+function commitManagedRootIdentity(threadId, meta = {}) {
+  const existing = threadIdentities.get(threadId);
+  // Hard guard (P0 #1): NEVER overwrite an already-confirmed subagent (managed or unattached) or ignored thread
+  if (isSubagentOrIgnoredKind(existing?.kind)) {
+    const err = new Error(`Cannot promote confirmed ${existing.kind} thread "${threadId}" to managed_root.`);
+    err.statusCode = 409;
+    throw err;
+  }
+  const prev = existing || {};
+  const nowIso = new Date().toISOString();
+  const sourceVerified =
+    meta.sourceVerified !== undefined
+      ? Boolean(meta.sourceVerified)
+      : prev.sourceVerified !== undefined
+      ? Boolean(prev.sourceVerified)
+      : true;
+  threadIdentities.set(threadId, {
+    kind: "managed_root",
+    sourceVerified,
+    parentThreadId: null,
+    rootParentThreadId: null,
+    depth: 0,
+    agentPath: null,
+    agentNickname: null,
+    agentRole: null,
+    subagentKind: null,
+    sourceKind: meta.sourceKind || prev.sourceKind || (sourceVerified ? "top_level" : "unknown"),
+    name: meta.name ?? prev.name ?? null,
+    cwd: meta.cwd ?? prev.cwd ?? null,
+    model: meta.model ?? prev.model ?? null,
+    effort: meta.effort !== undefined ? meta.effort : (prev.effort ?? null),
+    sandbox: meta.sandbox ?? prev.sandbox ?? null,
+    approvalPolicy: meta.approvalPolicy ?? prev.approvalPolicy ?? null,
+    observationIncomplete: Boolean(meta.observationIncomplete ?? prev.observationIncomplete),
+    updatedAtIso: nowIso,
+  });
+}
+
+function commitManagedSubagent(threadId, meta) {
+  const existing = threadIdentities.get(threadId);
+  if ((existing?.kind === "managed_root" && existing.sourceVerified !== false) || existing?.kind === "ignored") return null;
+  const wasProvisionalRoot = existing?.kind === "managed_root" && existing.sourceVerified === false;
+  if (wasProvisionalRoot) {
+    revokeProvisionalRootRouting(threadId, "Thread reclassified as subagent_spawn");
+  }
+
+  const hint = subagentSpawnHints.get(threadId) || null;
+  const buf = pendingThreadBuffers.get(threadId) || null;
+  const snap = buf?.threadSnapshot || null;
+  const nowIso = new Date().toISOString();
+
+  const parentThreadId = meta.parentThreadId || hint?.parentThreadId || existing?.parentThreadId || null;
+  const rootParentThreadId = meta.rootParentThreadId || existing?.rootParentThreadId || parentThreadId;
+  const depth = Number.isInteger(meta.depth) ? meta.depth : (existing?.depth || 1);
+  const agentPath = meta.agentPath || hint?.agentPath || existing?.agentPath || null;
+  const agentNickname = meta.agentNickname || hint?.agentNickname || existing?.agentNickname || null;
+  const agentRole = meta.agentRole || hint?.agentRole || existing?.agentRole || null;
+  const subagentKind = meta.subagentKind || existing?.subagentKind || "thread_spawn";
+  const parentSt = threads.get(parentThreadId) || threads.get(rootParentThreadId) || null;
+  const parentIdent = threadIdentities.get(parentThreadId) || threadIdentities.get(rootParentThreadId) || null;
+  const cwd = cleanPathPrefix(meta.cwd || snap?.cwd || parentSt?.cwd || parentIdent?.cwd || existing?.cwd || null);
+  const model = meta.model || snap?.model || hint?.model || existing?.model || null;
+  const effort = meta.effort !== undefined ? meta.effort : (hint?.effort ?? existing?.effort ?? null);
+  const labels = formatSubagentLabels({ agentPath, agentNickname, agentRole, subagentKind, threadId });
+  const name = meta.name || snap?.name || existing?.name || labels.fullName;
+
+  threadIdentities.set(threadId, {
+    kind: "managed_subagent",
+    parentThreadId,
+    rootParentThreadId,
+    depth,
+    agentPath,
+    agentNickname,
+    agentRole,
+    subagentKind,
+    sourceKind: "subagent:thread_spawn",
+    name,
+    cwd,
+    model,
+    effort,
+    sandbox: null,
+    approvalPolicy: null,
+    observationIncomplete: Boolean(buf?.droppedTurnLifecycle || existing?.observationIncomplete),
+    updatedAtIso: nowIso,
+  });
+
+  const st = getThreadState(threadId);
+  st.isSubagent = true;
+  st.ownerConversationId = null;
+  st.ownerGen = 0;
+  st.parentThreadId = parentThreadId;
+  st.rootParentThreadId = rootParentThreadId;
+  st.depth = depth;
+  st.agentPath = agentPath;
+  st.agentNickname = agentNickname;
+  st.agentRole = agentRole;
+  st.subagentKind = subagentKind;
+  if (name) st.name = name;
+  if (cwd) st.cwd = cwd;
+  if (model) st.model = model;
+  if (effort !== undefined) st.effort = effort;
+  if (buf?.droppedTurnLifecycle) st.observationIncomplete = true;
+
+  // Only write initial thread_meta when transitioning from uncommitted, unattached_subagent, or revoked provisional root
+  if (!existing || existing.kind === "unattached_subagent" || wasProvisionalRoot) {
+    appendThreadLog(st, {
+      kind: "thread_meta",
+      action: "subagent_spawn",
+      classification: "subagent",
+      isSubagent: true,
+      parentThreadId: st.parentThreadId,
+      rootParentThreadId: st.rootParentThreadId,
+      depth: st.depth,
+      agentPath: st.agentPath,
+      agentNickname: st.agentNickname,
+      agentRole: st.agentRole,
+      subagentKind: st.subagentKind,
+      name: st.name,
+      cwd: st.cwd,
+      model: st.model,
+      effort: st.effort,
+    });
+  }
+  if (hint?.prompt) {
+    recordSubagentPromptOnce(st, hint);
+  }
+  replayPendingBuffer(threadId, st, { upstreamStatusType: snap?.status?.type || null });
+  return st;
+}
+
+function tryResolvePendingSubagents() {
+  let progressed = true;
+  let passes = 0;
+  while (progressed && passes < MAX_SUBAGENT_DEPTH + 2) {
+    progressed = false;
+    passes += 1;
+    // Check pending buffers AND previously-seen unattached_subagent identities whose parent may now be managed
+    for (const [tid, ident] of Array.from(threadIdentities.entries())) {
+      if (ident.kind !== "unattached_subagent" || !ident.parentThreadId) continue;
+      const res = resolveManagedRootForChild(ident.parentThreadId, tid);
+      if (res.status === "managed") {
+        // Optional metadata comes strictly from the bounded pendingThreadBuffers entry (if admitted within byte budget)
+        const buf = pendingThreadBuffers.get(tid);
+        const src = buf?.sourceHint;
+        const snap = buf?.threadSnapshot;
+        const hint = subagentSpawnHints.get(tid);
+        commitManagedSubagent(tid, {
+          parentThreadId: ident.parentThreadId,
+          rootParentThreadId: res.rootParentThreadId,
+          depth: src?.depth ?? res.depth,
+          agentPath: src?.agentPath || hint?.agentPath || null,
+          agentNickname: src?.agentNickname || hint?.agentNickname || null,
+          agentRole: src?.agentRole || hint?.agentRole || null,
+          subagentKind: src?.subagentKind || "thread_spawn",
+          cwd: snap?.cwd || null,
+          model: snap?.model || hint?.model || null,
+          effort: hint?.effort,
+          name: snap?.name || null,
+        });
+        progressed = true;
+      } else if (res.status === "ignored") {
+        threadIdentities.set(tid, { kind: "ignored", sourceKind: "subagent:unmanaged_or_cycle" });
+        discardPendingBuffer(tid, "subagent_unmanaged_or_cycle");
+        progressed = true;
+      }
+    }
+    for (const [tid, buf] of Array.from(pendingThreadBuffers.entries())) {
+      const existingIdent = threadIdentities.get(tid);
+      if (existingIdent && existingIdent.kind !== "unattached_subagent") continue;
+      const src = buf.sourceHint;
+      const hint = subagentSpawnHints.get(tid);
+      const parentId = src?.kind === "subagent_spawn" ? src.parentThreadId : hint?.parentThreadId;
+      if (!parentId) continue;
+      const res = resolveManagedRootForChild(parentId, tid);
+      if (res.status === "managed") {
+        commitManagedSubagent(tid, {
+          parentThreadId: parentId,
+          rootParentThreadId: res.rootParentThreadId,
+          depth: src?.depth ?? res.depth,
+          agentPath: src?.agentPath || hint?.agentPath || null,
+          agentNickname: src?.agentNickname || hint?.agentNickname || null,
+          agentRole: src?.agentRole || hint?.agentRole || null,
+          subagentKind: src?.subagentKind || "thread_spawn",
+          cwd: buf.threadSnapshot?.cwd || null,
+          model: buf.threadSnapshot?.model || hint?.model || null,
+          effort: hint?.effort,
+          name: buf.threadSnapshot?.name || null,
+        });
+        progressed = true;
+      } else if (res.status === "ignored") {
+        threadIdentities.set(tid, { kind: "ignored", sourceKind: "subagent:unmanaged_or_cycle" });
+        discardPendingBuffer(tid, "subagent_unmanaged_or_cycle");
+        progressed = true;
+      }
+    }
+    // Check spawn hints whose child has not emitted any buffer item yet but parent is managed
+    for (const [childId, hint] of Array.from(subagentSpawnHints.entries())) {
+      if (threadIdentities.has(childId) || pendingThreadBuffers.has(childId)) continue;
+      const res = resolveManagedRootForChild(hint.parentThreadId, childId);
+      if (res.status === "managed") {
+        commitManagedSubagent(childId, {
+          parentThreadId: hint.parentThreadId,
+          rootParentThreadId: res.rootParentThreadId,
+          depth: res.depth,
+          agentPath: hint.agentPath || null,
+          agentNickname: hint.agentNickname || null,
+          agentRole: hint.agentRole || null,
+          subagentKind: "thread_spawn",
+          model: hint.model || null,
+          effort: hint.effort,
+        });
+        progressed = true;
+      }
+    }
+  }
+}
+
+function replayPendingBuffer(threadId, st, { upstreamStatusType = null } = {}) {
+  const droppedAcrossBucket = consumeAdmissionDroppedLifecycle(threadId);
+  const buf = pendingThreadBuffers.get(threadId);
+  const hadDroppedLifecycle = Boolean(droppedAcrossBucket || buf?.droppedTurnLifecycle);
+
+  if (buf) {
+    clearPendingBufferTimer(buf);
+    pendingBufferTotalBytes = Math.max(0, pendingBufferTotalBytes - buf.bytes);
+    pendingThreadBuffers.delete(threadId);
+  }
+
+  if (hadDroppedLifecycle) {
+    st.observationIncomplete = true;
+    syncIdentityMetadata(st);
+    if (upstreamStatusType === "active" && !st.activeTurnId) {
+      st.hasUnobservedActiveTurn = true;
+    }
+  }
+
+  if (buf) {
+    for (const item of buf.items) {
+      if (item.kind === "notification") {
+        processServerNotification(item.msg);
+      } else if (item.kind === "request") {
+        const u = item.upstreamEntry;
+        if (!u || u.state === "resolved" || u.state === "finished" || u.replyClaimed) continue;
+        if (u.timer) {
+          clearTimeout(u.timer);
+          u.timer = null;
+        }
+        dispatchAdmittedServerRequest(item.msg, u, st);
+      }
+    }
+  }
+
+  if (hadDroppedLifecycle && upstreamStatusType === "active" && !st.activeTurnId) {
+    st.hasUnobservedActiveTurn = true;
+  }
+}
+
+/**
+ * Side-effect-free activity view used by /resume claim checks BEFORE committing or replaying buffer.
+ * Mirrors real processServerRequest / turn validation so stale-turn approvals or unknown tools
+ * NEVER falsely flip a running turn into waiting_input.
+ */
+function computeBufferedActivityView(threadId, resData, existingSt) {
+  const buf = pendingThreadBuffers.get(threadId);
+  const evMeta = evictedThreadMeta.get(threadId) || null;
+  const coldRec = coldEvictedThreads.get(threadId) || null;
+  const upstreamStatus = resData?.thread?.status?.type || null;
+
+  const startedTurnIds = new Set(existingSt?.startedTurnIds || evMeta?.startedTurnIds || coldRec?.startedTurnIds || []);
+  const completedTurnIds = new Set(existingSt?.completedTurnIds || evMeta?.completedTurnIds || coldRec?.completedTurnIds || []);
+  const supersededTurnIds = new Set(existingSt?.supersededTurnIds || evMeta?.supersededTurnIds || coldRec?.supersededTurnIds || []);
+
+  let activeTurnId = existingSt?.activeTurnId || null;
+  let running = existingSt?.status === "running";
+  let waitingInput = existingSt?.status === "waiting_input";
+  let hasBlockingRequest = existingSt ? listBlockingPendingRequestsForTurn(threadId, existingSt.activeTurnId).length > 0 : false;
+  let hasPendingRequest = existingSt ? listPendingRequests(threadId).length > 0 : false;
+  let completedObserved = false;
+  let indeterminate = Boolean(
+    buf?.droppedTurnLifecycle ||
+    admissionDroppedLifecycle.has(threadId) ||
+    existingSt?.observationIncomplete
+  );
+
+  const isProjectedTurnStale = (turnId) => {
+    if (!turnId) return true;
+    if (completedTurnIds.has(turnId) || supersededTurnIds.has(turnId)) return true;
+    if (activeTurnId && turnId !== activeTurnId) return true;
+    if (!activeTurnId && startedTurnIds.has(turnId)) return true;
+    return false;
+  };
+
+  if (buf) {
+    for (const item of buf.items) {
+      if (item.kind === "notification") {
+        const m = item.msg?.method;
+        const p = item.msg?.params || {};
+        if (m === "turn/started") {
+          const tid = p.turn?.id || p.turnId || null;
+          if (!tid || completedTurnIds.has(tid) || supersededTurnIds.has(tid)) continue;
+          if (activeTurnId && activeTurnId !== tid) {
+            supersededTurnIds.add(activeTurnId);
+          }
+          startedTurnIds.add(tid);
+          activeTurnId = tid;
+          running = true;
+          waitingInput = false;
+          hasBlockingRequest = false;
+          completedObserved = false;
+        } else if (m === "turn/completed") {
+          const tid = p.turn?.id || p.turnId || null;
+          if (!tid && activeTurnId) continue;
+          if (tid && completedTurnIds.has(tid)) continue;
+          if (tid) completedTurnIds.add(tid);
+          if (tid && supersededTurnIds.has(tid)) continue;
+          if (tid && activeTurnId && tid !== activeTurnId) continue;
+          activeTurnId = null;
+          running = false;
+          waitingInput = false;
+          hasBlockingRequest = false;
+          completedObserved = true;
+        } else if (m === "thread/status/changed") {
+          const stType = p.status?.type || null;
+          if (stType === "active" && !activeTurnId) {
+            indeterminate = true;
+          }
+        }
+      } else if (item.kind === "request") {
+        const u = item.upstreamEntry;
+        if (!u || u.state === "resolved" || u.state === "finished" || u.replyClaimed) continue;
+        const m = item.msg?.method;
+        const p = item.msg?.params || {};
+        if (!SUPPORTED_SERVER_REQUESTS.has(m)) continue;
+
+        if (m === "item/tool/call") {
+          if (p.namespace || p.tool !== "message_supervisor") continue;
+          const reqTurnId = typeof p.turnId === "string" && p.turnId.trim() ? p.turnId.trim() : null;
+          if (!reqTurnId || isProjectedTurnStale(reqTurnId)) continue;
+          let args = p.arguments;
+          if (typeof args === "string") {
+            try { args = JSON.parse(args); } catch { args = null; }
+          }
+          const isPlainObj = args && typeof args === "object" && !Array.isArray(args);
+          const text = isPlainObj && typeof args.message === "string" ? args.message.trim() : "";
+          const rawWait = isPlainObj ? args.wait_for_reply : undefined;
+          const validWait = rawWait === undefined || typeof rawWait === "boolean";
+          if (!isPlainObj || !text || !validWait) continue;
+          if (!activeTurnId) {
+            startedTurnIds.add(reqTurnId);
+            activeTurnId = reqTurnId;
+            // Mirror ensureTurnStarted: valid non-blocking tool call on an idle thread starts the turn as running!
+            running = true;
+            completedObserved = false;
+          }
+          if (rawWait === true) {
+            hasBlockingRequest = true;
+            hasPendingRequest = true;
+            waitingInput = true;
+            running = false;
+          }
+        } else {
+          const isLegacyApproval = m === "applyPatchApproval" || m === "execCommandApproval";
+          const reqTurnId = typeof p.turnId === "string" && p.turnId.trim() ? p.turnId.trim() : null;
+          if (!reqTurnId && (!isLegacyApproval || !activeTurnId)) continue;
+          const effTurnId = reqTurnId || activeTurnId;
+          if (isProjectedTurnStale(effTurnId)) continue;
+          if (!activeTurnId) {
+            startedTurnIds.add(effTurnId);
+            activeTurnId = effTurnId;
+            // Mirror ensureTurnStarted: valid non-blocking request on an idle thread transitions it to running!
+            running = true;
+            completedObserved = false;
+          }
+          hasPendingRequest = true;
+          const isBlocking = m === "item/tool/requestUserInput" ? p.isBlocking !== false : true;
+          if (isBlocking) {
+            hasBlockingRequest = true;
+            waitingInput = true;
+            running = false;
+          }
+        }
+      }
+    }
+  }
+
+  if (upstreamStatus === "active" && !running && !waitingInput && !completedObserved) {
+    indeterminate = true;
+  }
+
+  return {
+    running,
+    waitingInput,
+    hasBlockingRequest,
+    hasPendingRequest,
+    completedObserved,
+    indeterminate,
+    activeTurnId,
+    upstreamStatus,
+  };
+}
+
 function handleServerNotification(msg) {
   const method = msg.method;
   const p = msg.params || {};
-  const threadId = p.threadId || p.thread?.id;
 
+  // Always handle serverRequest/resolved immediately across BOTH buffered upstreamRequests and active pendingServerRequests
   if (method === "serverRequest/resolved") {
     const reqRpcId = p.requestId;
+    const reqKey = makeUpstreamReqKey(codexConnGen, reqRpcId);
+    const uEntry = upstreamRequests.get(reqKey);
+    if (uEntry && (!p.threadId || !uEntry.threadId || uEntry.threadId === p.threadId)) {
+      finalizeUpstreamRequest(uEntry, "resolved");
+    } else {
+      recordUpstreamReqFinished(codexConnGen, reqRpcId);
+    }
     let removedEntry = null;
     for (const [reqId, entry] of pendingServerRequests.entries()) {
       if (entry.rpcId === reqRpcId && (!p.threadId || entry.threadId === p.threadId)) {
         entry.resolvedByServer = true;
         entry.replyClaimed = true;
         pendingServerRequests.delete(reqId);
+        if (entry.upstreamEntry) finalizeUpstreamRequest(entry.upstreamEntry, "resolved");
         removedEntry = entry;
         break;
       }
     }
     if (removedEntry) {
-      const st = getThreadState(removedEntry.threadId);
-      if (
-        st.status === "waiting_input" &&
-        st.activeTurnId &&
-        listBlockingPendingRequestsForTurn(st.threadId, st.activeTurnId).length === 0
-      ) {
-        st.status = "running";
-        // Only credit supervisor contact here if /respond write ALREADY succeeded before serverRequest/resolved arrived
-        const creditContact = Boolean(
-          removedEntry.writeConfirmed && removedEntry.turnId && removedEntry.turnId === st.activeTurnId
-        );
-        st.lastProgressKind = creditContact ? "supervisor:responded" : "serverRequest/resolved";
-        onTurnEnteredRunning(st, performance.now(), { creditContact });
+      const st = threads.get(removedEntry.threadId);
+      if (st) {
+        if (
+          st.status === "waiting_input" &&
+          st.activeTurnId &&
+          listBlockingPendingRequestsForTurn(st.threadId, st.activeTurnId).length === 0
+        ) {
+          st.status = "running";
+          const creditContact = Boolean(
+            removedEntry.writeConfirmed && removedEntry.turnId && removedEntry.turnId === st.activeTurnId
+          );
+          st.lastProgressKind = creditContact ? "supervisor:responded" : "serverRequest/resolved";
+          onTurnEnteredRunning(st, performance.now(), { creditContact });
+        }
+        appendThreadLog(st, { kind: "server_request_resolved_by_server", reqId: removedEntry.reqId, rpcId: reqRpcId });
+        if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
       }
-      appendThreadLog(st, { kind: "server_request_resolved_by_server", reqId: removedEntry.reqId, rpcId: reqRpcId });
-      if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
     }
     return;
   }
+
+  // Extract identity metadata from thread/started IMMEDIATELY before buffering so child threads can unlock
+  if (method === "thread/started") {
+    const th = p.thread || {};
+    const tid = th.id || p.threadId || null;
+    if (!tid) return;
+    const parsedSource = parseSessionSource(th.source);
+    const existingIdent = threadIdentities.get(tid);
+
+    if (parsedSource.kind === "internal_ignored") {
+      if (!existingIdent || existingIdent.kind !== "managed_root" || existingIdent.sourceVerified === false) {
+        const wasProv = existingIdent?.kind === "managed_root" && existingIdent.sourceVerified === false;
+        if (wasProv) {
+          revokeProvisionalRootRouting(tid, "Thread reclassified as internal_ignored");
+          appendRevocationLogIfExists(tid, {
+            classification: "ignored",
+            isSubagent: false,
+            sourceVerified: true,
+            sourceKind: parsedSource.rawKind || "internal",
+          });
+          threads.delete(tid);
+        }
+        threadIdentities.set(tid, { kind: "ignored", sourceKind: parsedSource.rawKind });
+        discardPendingBuffer(tid, "internal_ignored");
+        if (wasProv) {
+          reevaluateDescendantsOf(tid, "Ancestor reclassified as internal_ignored");
+          tryResolvePendingSubagents();
+        }
+      }
+      return;
+    }
+
+    if (parsedSource.kind === "subagent_spawn") {
+      if (existingIdent?.kind === "managed_root" && existingIdent.sourceVerified !== false) return;
+      const revokingProvisionalRoot = existingIdent?.kind === "managed_root" && existingIdent.sourceVerified === false;
+      if (existingIdent?.kind === "managed_subagent") {
+        const st = threads.get(tid);
+        if (st) {
+          if (parsedSource.agentPath && !st.agentPath) st.agentPath = parsedSource.agentPath;
+          if (parsedSource.agentNickname && !st.agentNickname) st.agentNickname = parsedSource.agentNickname;
+          if (parsedSource.agentRole && !st.agentRole) st.agentRole = parsedSource.agentRole;
+          if (th.cwd && !st.cwd) st.cwd = cleanPathPrefix(th.cwd);
+          if (th.model && !st.model) st.model = th.model;
+          syncIdentityMetadata(st);
+        }
+        return;
+      }
+      const res = resolveManagedRootForChild(parsedSource.parentThreadId, tid);
+      if (res.status === "managed") {
+        commitManagedSubagent(tid, {
+          parentThreadId: parsedSource.parentThreadId,
+          rootParentThreadId: res.rootParentThreadId,
+          depth: parsedSource.depth ?? res.depth,
+          agentPath: parsedSource.agentPath,
+          agentNickname: parsedSource.agentNickname,
+          agentRole: parsedSource.agentRole,
+          subagentKind: parsedSource.subagentKind,
+          cwd: th.cwd || null,
+          model: th.model || null,
+          name: th.name || null,
+        });
+        if (revokingProvisionalRoot) reevaluateDescendantsOf(tid, "Ancestor reclassified as subagent_spawn");
+        tryResolvePendingSubagents();
+      } else if (res.status === "ignored") {
+        if (revokingProvisionalRoot) {
+          revokeProvisionalRootRouting(tid, "Thread reclassified as unmanaged subagent");
+          appendRevocationLogIfExists(tid, {
+            classification: "ignored",
+            isSubagent: true,
+            parentThreadId: parsedSource.parentThreadId || null,
+            sourceVerified: true,
+          });
+          threads.delete(tid);
+        }
+        threadIdentities.set(tid, { kind: "ignored", sourceKind: "subagent:unmanaged_or_cycle" });
+        discardPendingBuffer(tid, "subagent_unmanaged_or_cycle");
+        if (revokingProvisionalRoot) {
+          reevaluateDescendantsOf(tid, "Ancestor reclassified as unmanaged subagent");
+          tryResolvePendingSubagents();
+        }
+      } else {
+        if (revokingProvisionalRoot) {
+          revokeProvisionalRootRouting(tid, "Thread reclassified as unattached subagent");
+          appendRevocationLogIfExists(tid, {
+            classification: "unattached_subagent",
+            isSubagent: true,
+            parentThreadId: parsedSource.parentThreadId || null,
+            sourceVerified: true,
+          });
+          threads.delete(tid);
+          threadIdentities.delete(tid);
+        }
+        // Store minimal exclusion record independently; keep optional metadata strictly inside bounded pendingThreadBuffers
+        recordUnattachedSubagentIdentity(tid, parsedSource.parentThreadId);
+        const buf = getOrCreatePendingBuffer(tid);
+        if (buf) setPendingBufferMetadata(buf, parsedSource, th);
+        if (revokingProvisionalRoot) {
+          reevaluateDescendantsOf(tid, "Ancestor reclassified as unattached subagent");
+          tryResolvePendingSubagents();
+        }
+      }
+      return;
+    }
+
+    // R5 P1 #2: Upgrade provisional root to verified even when already evicted (persist verify_root WITHOUT recreating ThreadState)
+    if (parsedSource.kind === "top_level" && existingIdent?.kind === "managed_root" && existingIdent.sourceVerified === false) {
+      existingIdent.sourceVerified = true;
+      existingIdent.sourceKind = parsedSource.rawKind || "top_level";
+      appendVerifyRootLogIfExists(tid, existingIdent.sourceKind);
+      tryResolvePendingSubagents();
+      return;
+    }
+
+    // top_level or unknown: stash trimmed snapshot/sourceHint in pending buffer unless already committed
+    if (!existingIdent) {
+      const buf = getOrCreatePendingBuffer(tid);
+      if (buf) setPendingBufferMetadata(buf, parsedSource, th);
+    }
+    return;
+  }
+
+  const threadId = p.threadId || p.thread?.id;
+  if (!threadId) return;
+
+  // P0 #4: Cold-evicted threads MUST NOT be resurrected by late/stale notifications until explicit /resume or /send
+  if (coldEvictedThreads.has(threadId) && !threads.has(threadId)) {
+    return;
+  }
+
+  const ident = threadIdentities.get(threadId);
+  if (ident?.kind === "ignored") {
+    return;
+  }
+  if (ident?.kind === "managed_root" || ident?.kind === "managed_subagent") {
+    processServerNotification(msg);
+    return;
+  }
+
+  // Uncommitted threadId: buffer with bounds (never drop early events, never create phantom ThreadState)
+  enqueuePendingItem(threadId, { kind: "notification", msg });
+}
+
+function processServerNotification(msg) {
+  const method = msg.method;
+  const p = msg.params || {};
+  const threadId = p.threadId || p.thread?.id;
+  if (!threadId) return;
 
   if (method === "turn/started" && threadId) {
     const st = getThreadState(threadId);
@@ -2707,6 +4015,37 @@ function handleServerNotification(msg) {
         summary: truncateText(String(summary), 400),
         outputTail: outText,
       });
+      // Only successful `spawnAgent` results serve as supplemental parent edges (never wait/sendInput)
+      if (
+        item.type === "collabAgentToolCall" &&
+        (item.tool === "spawnAgent" || item.tool === "spawn_agent") &&
+        item.status === "completed" &&
+        Array.isArray(item.receiverThreadIds) &&
+        item.receiverThreadIds.length > 0
+      ) {
+        const senderTid = item.senderThreadId || threadId;
+        for (const childTid of item.receiverThreadIds) {
+          if (typeof childTid !== "string" || !childTid || childTid === senderTid) continue;
+          const prevHint = subagentSpawnHints.get(childTid) || {};
+          const mergedHint = {
+            parentThreadId: prevHint.parentThreadId || senderTid,
+            prompt: item.prompt || prevHint.prompt || null,
+            model: item.model || prevHint.model || null,
+            effort: item.reasoningEffort || prevHint.effort || null,
+            agentPath: prevHint.agentPath || null,
+            agentNickname: prevHint.agentNickname || null,
+            agentRole: prevHint.agentRole || null,
+            parentTurnId: turnId || prevHint.parentTurnId || null,
+            itemId: item.id || prevHint.itemId || null,
+          };
+          setBoundedMap(subagentSpawnHints, childTid, mergedHint, MAX_SUBAGENT_HINTS);
+          const existingChild = threads.get(childTid);
+          if (existingChild?.isSubagent && mergedHint.prompt) {
+            recordSubagentPromptOnce(existingChild, mergedHint);
+          }
+        }
+        tryResolvePendingSubagents();
+      }
     } else if (item.type === "plan") {
       const planText = String(item.text || "").trim();
       if (planText) {
@@ -2731,6 +4070,64 @@ function handleServerNotification(msg) {
         summary,
         outputTail: "",
       });
+      // Authoritative sub-agent creation event on Codex 0.169.1+ app-server:
+      // `subAgentActivity` with `kind === "started"` establishes the parent -> child edge even when
+      // app-server does not emit `thread/started` or `collabAgentToolCall(spawnAgent)` for the child.
+      if (typeof item.agentThreadId === "string" && item.agentThreadId && item.agentThreadId !== threadId) {
+        if (kindStr === "started") {
+          const prevHint = subagentSpawnHints.get(item.agentThreadId) || {};
+          const mergedHint = {
+            parentThreadId: prevHint.parentThreadId || threadId,
+            prompt: prevHint.prompt || null,
+            model: item.model || prevHint.model || null,
+            effort: item.reasoningEffort || prevHint.effort || null,
+            agentPath: item.agentPath || prevHint.agentPath || null,
+            agentNickname: prevHint.agentNickname || null,
+            agentRole: prevHint.agentRole || null,
+            parentTurnId: turnId || prevHint.parentTurnId || null,
+            itemId: item.id || prevHint.itemId || null,
+          };
+          setBoundedMap(subagentSpawnHints, item.agentThreadId, mergedHint, MAX_SUBAGENT_HINTS);
+          tryResolvePendingSubagents();
+        }
+        const childSt = threads.get(item.agentThreadId);
+        if (childSt?.isSubagent) {
+          let metaChanged = false;
+          if (item.agentPath && childSt.agentPath !== item.agentPath) {
+            childSt.agentPath = item.agentPath;
+            metaChanged = true;
+          }
+          if (item.model && !childSt.model) {
+            childSt.model = item.model;
+            metaChanged = true;
+          }
+          if (item.reasoningEffort && !childSt.effort) {
+            childSt.effort = item.reasoningEffort;
+            metaChanged = true;
+          }
+          if (metaChanged) {
+            const labels = formatSubagentLabels(childSt);
+            childSt.name = labels.fullName;
+            syncIdentityMetadata(childSt);
+            appendThreadLog(childSt, {
+              kind: "thread_meta",
+              action: "subagent_update",
+              isSubagent: true,
+              parentThreadId: childSt.parentThreadId,
+              rootParentThreadId: childSt.rootParentThreadId,
+              depth: childSt.depth,
+              agentPath: childSt.agentPath,
+              agentNickname: childSt.agentNickname,
+              agentRole: childSt.agentRole,
+              subagentKind: childSt.subagentKind,
+              name: childSt.name,
+              cwd: childSt.cwd,
+              model: childSt.model,
+              effort: childSt.effort,
+            });
+          }
+        }
+      }
     } else if (item.type === "contextCompaction") {
       appendThreadLog(st, { kind: "context_compaction", turnId });
     } else if (item.type === "enteredReviewMode" || item.type === "exitedReviewMode") {
@@ -2937,26 +4334,164 @@ const SUPPORTED_SERVER_REQUESTS = new Set([
 function handleServerRequest(msg) {
   const method = msg.method;
   const p = msg.params || {};
+  const reqKey = makeUpstreamReqKey(codexConnGen, msg.id);
+
+  // Single lifecycle entry per (connection, rpcId-type, rpcId): exact per-connection dedup
+  if (upstreamRequests.has(reqKey) || isUpstreamReqFinished(codexConnGen, msg.id)) {
+    logDaemon(`Ignoring duplicate upstream server request rpcId=${msg.id} method=${method}`);
+    return;
+  }
+
+  let resolvedTid = p.threadId || null;
+  if (!resolvedTid && p.conversationId && (threads.has(p.conversationId) || threadOwners.has(p.conversationId) || threadIdentities.has(p.conversationId))) {
+    resolvedTid = p.conversationId;
+  }
+  const threadId = resolvedTid || p.conversationId || null;
+
+  const upstreamEntry = {
+    reqKey,
+    connGen: codexConnGen,
+    rpcId: msg.id,
+    method,
+    threadId,
+    params: p,
+    state: "pending", // pending | resolved | reply_claimed | finished
+    replyClaimed: false,
+    timer: null,
+    pendingEntry: null,
+  };
+  upstreamRequests.set(reqKey, upstreamEntry);
 
   if (!SUPPORTED_SERVER_REQUESTS.has(method)) {
     logDaemon(`Rejecting unsupported server request method=${method} rpcId=${msg.id}`);
-    sendJsonRpcAsync({
-      jsonrpc: "2.0",
-      id: msg.id,
-      error: { code: -32601, message: `codex-supervisor does not support server request method: ${method}` },
-    }).catch((e) => logDaemon(`Failed to reject unsupported request: ${e.message}`));
+    sendRawUpstreamReplyOnce(
+      upstreamEntry,
+      {
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32601, message: `codex-supervisor does not support server request method: ${method}` },
+      },
+      "unsupported request error"
+    );
     return;
   }
+
+  if (!threadId) {
+    sendCancelReplyOnce(upstreamEntry, "Missing threadId on server request");
+    return;
+  }
+
+  // P0 #4: Cold-evicted threads do not resurrect from late/stale requests; cancel cleanly
+  if (coldEvictedThreads.has(threadId) && !threads.has(threadId)) {
+    sendCancelReplyOnce(upstreamEntry, "Cold-evicted thread request cancelled pending explicit resume");
+    return;
+  }
+
+  const ident = threadIdentities.get(threadId);
+  if (ident?.kind === "ignored") {
+    sendCancelReplyOnce(upstreamEntry, "Ignored internal/unmanaged thread request");
+    return;
+  }
+  if (ident?.kind === "managed_subagent") {
+    handleSubagentServerRequest(msg, upstreamEntry, getThreadState(threadId));
+    return;
+  }
+  if (ident?.kind === "managed_root") {
+    const st = getThreadState(threadId);
+    // R5 P0: Unverified provisional roots MUST NEVER publish/route approvals or questions to supervisor!
+    if (ident.sourceVerified === false) {
+      appendThreadLog(st, { kind: "provisional_request_cancelled", method, rpcId: msg.id });
+      sendCancelReplyOnce(upstreamEntry, "Provisional unverified thread interactive request cancelled pending identity confirmation");
+      return;
+    }
+    processServerRequest(msg, upstreamEntry, st);
+    return;
+  }
+
+  // Uncommitted threadId: buffer with independent timeout so upstream never hangs
+  upstreamEntry.timer = setTimeout(() => {
+    if (upstreamEntry.state !== "pending" || upstreamEntry.replyClaimed) return;
+    sendCancelReplyOnce(upstreamEntry, "Early server request timed out waiting for thread admission");
+  }, EARLY_REQ_TIMEOUT_MS);
+  upstreamEntry.timer.unref?.();
+  enqueuePendingItem(threadId, { kind: "request", msg, upstreamEntry });
+}
+
+function dispatchAdmittedServerRequest(msg, upstreamEntry, st) {
+  if (!upstreamEntry || upstreamEntry.state !== "pending" || upstreamEntry.replyClaimed) return;
+  if (st.isSubagent) {
+    handleSubagentServerRequest(msg, upstreamEntry, st);
+  } else if (threadIdentities.get(st.threadId)?.sourceVerified === false) {
+    appendThreadLog(st, { kind: "provisional_request_cancelled", method: msg.method, rpcId: msg.id });
+    sendCancelReplyOnce(upstreamEntry, "Provisional unverified thread interactive request cancelled pending identity confirmation");
+  } else {
+    processServerRequest(msg, upstreamEntry, st);
+  }
+}
+
+function handleSubagentServerRequest(msg, upstreamEntry, st) {
+  const method = msg.method;
+  const p = msg.params || {};
+  const turnId = typeof p.turnId === "string" && p.turnId.trim() ? p.turnId.trim() : st.activeTurnId || null;
+
+  // Phase 1 strict subagent isolation:
+  // Only valid non-blocking message_supervisor is logged & acknowledged cleanly;
+  // ALL other interactive requests (including isBlocking:false requestUserInput & approvals) are cancelled via single entry.
+  if (method === "item/tool/call" && !p.namespace && p.tool === "message_supervisor") {
+    let args = p.arguments;
+    if (typeof args === "string") {
+      try { args = JSON.parse(args); } catch { args = null; }
+    }
+    const isPlainObj = args && typeof args === "object" && !Array.isArray(args);
+    const text = isPlainObj && typeof args.message === "string" ? args.message.trim() : "";
+    const rawWait = isPlainObj ? args.wait_for_reply : undefined;
+    const validWait = rawWait === undefined || typeof rawWait === "boolean";
+    if (isPlainObj && text && validWait && rawWait !== true) {
+      appendThreadLog(st, { kind: "message_supervisor_call", turnId, waitForReply: false, message: text });
+      sendRawUpstreamReplyOnce(
+        upstreamEntry,
+        {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            success: true,
+            contentItems: [{ type: "inputText", text: "Logged to subagent transcript." }],
+          },
+        },
+        "subagent message_supervisor ack"
+      );
+      return;
+    }
+  }
+
+  appendThreadLog(st, {
+    kind: "subagent_request_cancelled",
+    method,
+    rpcId: msg.id,
+    turnId,
+    isBlocking: method === "item/tool/requestUserInput" ? p.isBlocking !== false : true,
+  });
+  sendCancelReplyOnce(upstreamEntry, "Subagent interactive request cancelled in Phase 1 read-only observation mode");
+}
+
+function processServerRequest(msg, upstreamEntry, st) {
+  const method = msg.method;
+  const p = msg.params || {};
+  const threadId = st.threadId;
 
   // Handle native subagent->supervisor communication tool
   if (method === "item/tool/call") {
     if (p.namespace || p.tool !== "message_supervisor") {
       logDaemon(`Rejecting unknown dynamic tool=${p.namespace ? p.namespace + "." : ""}${p.tool} rpcId=${msg.id}`);
-      sendJsonRpcAsync({
-        jsonrpc: "2.0",
-        id: msg.id,
-        error: { code: -32601, message: `Unsupported dynamic tool: ${p.namespace ? p.namespace + "." : ""}${p.tool}` },
-      }).catch((e) => logDaemon(`Failed to reject unknown dynamic tool: ${e.message}`));
+      sendRawUpstreamReplyOnce(
+        upstreamEntry,
+        {
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32601, message: `Unsupported dynamic tool: ${p.namespace ? p.namespace + "." : ""}${p.tool}` },
+        },
+        "unknown dynamic tool error"
+      );
       return;
     }
 
@@ -2973,42 +4508,52 @@ function handleServerRequest(msg) {
     const rawWait = isPlainObj ? args.wait_for_reply : undefined;
     const validWait = rawWait === undefined || typeof rawWait === "boolean";
     const waitForReply = rawWait === true;
-    const threadId = p.threadId || "unknown";
     const turnId = typeof p.turnId === "string" && p.turnId.trim() ? p.turnId.trim() : null;
 
     if (!turnId) {
       logDaemon(`Rejecting item/tool/call without turnId rpcId=${msg.id}`);
-      sendJsonRpcAsync({
-        jsonrpc: "2.0",
-        id: msg.id,
-        error: { code: -32602, message: "Invalid params: turnId required" },
-      }).catch((e) => logDaemon(`Failed to reject missing-turnId tool call: ${e.message}`));
+      sendRawUpstreamReplyOnce(
+        upstreamEntry,
+        {
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32602, message: "Invalid params: turnId required" },
+        },
+        "missing turnId error"
+      );
       return;
     }
 
     if (!isPlainObj || !text || !validWait) {
-      sendJsonRpcAsync({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          success: false,
-          contentItems: [{ type: "inputText", text: "Error: arguments must be an object with non-empty string `message` and optional boolean `wait_for_reply`." }],
+      sendRawUpstreamReplyOnce(
+        upstreamEntry,
+        {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            success: false,
+            contentItems: [{ type: "inputText", text: "Error: arguments must be an object with non-empty string `message` and optional boolean `wait_for_reply`." }],
+          },
         },
-      }).catch((e) => logDaemon(`Failed to reply invalid message_supervisor call: ${e.message}`));
+        "invalid message_supervisor args"
+      );
       return;
     }
 
-    const st = getThreadState(threadId);
     if (isTurnEndedOrSuperseded(st, turnId) || (st.activeTurnId && turnId !== st.activeTurnId) || (!st.activeTurnId && st.startedTurnIds.has(turnId))) {
       appendThreadLog(st, { kind: "server_request_rejected_stale", method, rpcId: msg.id, turnId, activeTurnId: st.activeTurnId });
-      sendJsonRpcAsync({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          success: false,
-          contentItems: [{ type: "inputText", text: "Stale turn request rejected" }],
+      sendRawUpstreamReplyOnce(
+        upstreamEntry,
+        {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            success: false,
+            contentItems: [{ type: "inputText", text: "Stale turn request rejected" }],
+          },
         },
-      }).catch((e) => logDaemon(`Failed to reject stale message_supervisor call: ${e.message}`));
+        "stale message_supervisor rejection"
+      );
       return;
     }
     if (!st.activeTurnId) {
@@ -3019,14 +4564,18 @@ function handleServerRequest(msg) {
 
     if (!waitForReply) {
       // Non-blocking milestone alert: immediately unblock Codex and wake supervisor!
-      sendJsonRpcAsync({
-        jsonrpc: "2.0",
-        id: msg.id,
-        result: {
-          success: true,
-          contentItems: [{ type: "inputText", text: "Delivered to supervisor. Continue your work." }],
+      sendRawUpstreamReplyOnce(
+        upstreamEntry,
+        {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            success: true,
+            contentItems: [{ type: "inputText", text: "Delivered to supervisor. Continue your work." }],
+          },
         },
-      }).catch((e) => logDaemon(`Failed to ack non-blocking message_supervisor: ${e.message}`));
+        "non-blocking message_supervisor ack"
+      );
 
       recordTurnProgress(st, turnId, "tool:message_supervisor");
       pushEvent(threadId, "critical", "supervisor_message", turnId, {
@@ -3041,6 +4590,7 @@ function handleServerRequest(msg) {
     const qEntry = {
       reqId,
       rpcId: msg.id,
+      upstreamEntry,
       method,
       threadId,
       turnId,
@@ -3057,6 +4607,7 @@ function handleServerRequest(msg) {
       supervisorMessage: text,
       createdAt: new Date().toISOString(),
     };
+    upstreamEntry.pendingEntry = qEntry;
     pendingServerRequests.set(reqId, qEntry);
     st.status = "waiting_input";
     rescheduleBgWatchdog(st);
@@ -3068,23 +4619,20 @@ function handleServerRequest(msg) {
     return;
   }
 
-  // Resolve legacy p.conversationId only to known Codex threads; never treat it as an Antigravity owner
-  let threadId = p.threadId || null;
-  if (!threadId && p.conversationId && (threads.has(p.conversationId) || threadOwners.has(p.conversationId))) {
-    threadId = p.conversationId;
-  }
-  if (!threadId) threadId = p.conversationId || "unknown";
   const isLegacyApproval = method === "applyPatchApproval" || method === "execCommandApproval";
   const reqTurnId = typeof p.turnId === "string" && p.turnId.trim() ? p.turnId.trim() : null;
-  const st = getThreadState(threadId);
 
   if (!reqTurnId && (!isLegacyApproval || !st.activeTurnId)) {
     logDaemon(`Rejecting ${method} without turnId rpcId=${msg.id}`);
-    sendJsonRpcAsync({
-      jsonrpc: "2.0",
-      id: msg.id,
-      error: { code: -32602, message: "Invalid params: turnId required" },
-    }).catch((e) => logDaemon(`Failed to reject missing-turnId request: ${e.message}`));
+    sendRawUpstreamReplyOnce(
+      upstreamEntry,
+      {
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32602, message: "Invalid params: turnId required" },
+      },
+      "missing turnId error"
+    );
     return;
   }
 
@@ -3095,7 +4643,7 @@ function handleServerRequest(msg) {
     (!st.activeTurnId && st.startedTurnIds.has(effTurnId))
   ) {
     appendThreadLog(st, { kind: "server_request_rejected_stale", method, rpcId: msg.id, turnId: effTurnId, activeTurnId: st.activeTurnId });
-    sendCancelReplyOnce({ rpcId: msg.id, method, params: p, replyClaimed: false }, "Stale turn request rejected");
+    sendCancelReplyOnce(upstreamEntry, "Stale turn request rejected");
     return;
   }
   if (!st.activeTurnId) {
@@ -3115,6 +4663,7 @@ function handleServerRequest(msg) {
   const entry = {
     reqId,
     rpcId: msg.id,
+    upstreamEntry,
     method,
     threadId,
     turnId: effTurnId,
@@ -3132,6 +4681,7 @@ function handleServerRequest(msg) {
     createdAt: new Date().toISOString(),
   };
   pendingServerRequests.set(reqId, entry);
+  upstreamEntry.pendingEntry = entry;
   if (isBlocking) {
     st.status = "waiting_input";
     rescheduleBgWatchdog(st);
@@ -3157,12 +4707,34 @@ function handleServerRequest(msg) {
   entry.eventSeq = reqEv.seq;
 }
 
-function failAllPendingAndWaiters(reason) {
+function failAllPendingAndWaiters(reason, { connGen = codexConnGen } = {}) {
+  // R3 P1 #1: Mark connection terminal & halt stdout frame dispatch BEFORE clearing dedup/request tables!
+  if (activeCodexConn && activeCodexConn.connGen === connGen) {
+    if (activeCodexConn.terminal) return;
+    activeCodexConn.terminal = true;
+    try {
+      activeCodexConn.rl?.close();
+    } catch {}
+    try {
+      codexProc?.stdout?.pause?.();
+    } catch {}
+  }
   codexReady = false;
   for (const { reject } of pendingRpc.values()) {
     reject(new Error(reason));
   }
   pendingRpc.clear();
+  for (const u of upstreamRequests.values()) {
+    finalizeUpstreamRequest(u, "finished");
+  }
+  upstreamRequests.clear();
+  resetFinishedUpstreamDedup();
+  admissionDroppedLifecycle.clear();
+  for (const buf of pendingThreadBuffers.values()) {
+    clearPendingBufferTimer(buf);
+  }
+  pendingThreadBuffers.clear();
+  pendingBufferTotalBytes = 0;
   for (const r of pendingServerRequests.values()) {
     r.retired = true;
     r.replyClaimed = true;
@@ -3204,6 +4776,9 @@ function failAllPendingAndWaiters(reason) {
 }
 
 async function startCodexProcess() {
+  const myConnGen = ++codexConnGen;
+  const connState = { connGen: myConnGen, terminal: false, rl: null };
+  activeCodexConn = connState;
   logDaemon(`Starting codex app-server: ${codexBin}`);
   codexProc = spawn(codexBin, ["app-server", "--stdio"], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -3212,7 +4787,7 @@ async function startCodexProcess() {
 
   codexProc.on("error", (err) => {
     logDaemon(`codex app-server spawn error: ${err.message}`);
-    failAllPendingAndWaiters(`codex app-server spawn error: ${err.message}`);
+    failAllPendingAndWaiters(`codex app-server spawn error: ${err.message}`, { connGen: myConnGen });
     if (!shuttingDown) {
       setTimeout(() => cleanupAndExit(1), 150);
     }
@@ -3220,7 +4795,7 @@ async function startCodexProcess() {
 
   codexProc.stdin.on("error", (err) => {
     logDaemon(`[codex stdin error] ${err.message}`);
-    failAllPendingAndWaiters(`codex app-server stdin error: ${err.message}`);
+    failAllPendingAndWaiters(`codex app-server stdin error: ${err.message}`, { connGen: myConnGen });
     if (!shuttingDown) {
       setTimeout(() => cleanupAndExit(1), 150);
     }
@@ -3234,7 +4809,7 @@ async function startCodexProcess() {
   // Use `close` (after stdio streams finish draining) rather than `exit`
   codexProc.on("close", (code, signal) => {
     logDaemon(`codex app-server closed code=${code} signal=${signal}`);
-    failAllPendingAndWaiters(`codex app-server closed (code=${code}, signal=${signal})`);
+    failAllPendingAndWaiters(`codex app-server closed (code=${code}, signal=${signal})`, { connGen: myConnGen });
     if (!shuttingDown) {
       // Allow pending HTTP error responses a brief window to flush before exiting
       setTimeout(() => cleanupAndExit(1), 200);
@@ -3242,7 +4817,9 @@ async function startCodexProcess() {
   });
 
   const rl = readline.createInterface({ input: codexProc.stdout });
+  connState.rl = rl;
   rl.on("line", (line) => {
+    if (connState.terminal || connState.connGen !== codexConnGen) return;
     if (!line.trim()) return;
     let msg;
     try {
@@ -4107,7 +5684,85 @@ async function handleApi(req, res) {
     return jsonResponse(res, 401, { error: "Unauthorized" });
   }
 
+  // Read-only /status (both full and ?threadId=) is routed AFTER auth and BEFORE refreshing lastActivityMs
+  // so panel polling or CLI status probes never extend daemon idle lifetime and never create phantom threads.
+  if (url.pathname === "/status" && req.method === "GET") {
+    try {
+      const rawTid = url.searchParams.get("threadId");
+      const threadId = typeof rawTid === "string" ? rawTid.trim() : "";
+      if (threadId) {
+        return jsonResponse(res, 200, buildReadOnlyThreadStatus(threadId));
+      }
+      const list = Array.from(threads.values()).map((st) => buildCompactSummary(st));
+      return jsonResponse(res, 200, {
+        instanceId: INSTANCE_ID,
+        daemonPid: process.pid,
+        codexBin,
+        threads: list,
+        pendingRequests: listPendingRequests(),
+      });
+    } catch (err) {
+      return jsonResponse(res, err.statusCode || 500, { error: err.message || String(err) });
+    }
+  }
+
   lastActivityMs = Date.now();
+
+  function assertControllableManagedRoot(threadId, actionName, { allowProvisional = false } = {}) {
+    const ident = threadIdentities.get(threadId);
+    if (ident?.kind === "managed_subagent" || ident?.kind === "unattached_subagent") {
+      const err = new Error(`Thread "${threadId}" is a read-only Codex subagent; "${actionName}" is only allowed on top-level managed threads.`);
+      err.statusCode = 409;
+      throw err;
+    }
+    if (ident?.kind === "ignored") {
+      const err = new Error(`Thread "${threadId}" is an internal/ignored thread and cannot be controlled via "${actionName}".`);
+      err.statusCode = 409;
+      throw err;
+    }
+    if (!allowProvisional && ident?.kind === "managed_root" && ident.sourceVerified === false) {
+      const err = new Error(
+        `Thread "${threadId}" is provisionally observed (source unverified); "${actionName}" requires confirmed top-level root identity.`
+      );
+      err.statusCode = 409;
+      throw err;
+    }
+    const isKnownRoot =
+      ident?.kind === "managed_root" ||
+      threads.has(threadId) ||
+      threadOwners.has(threadId) ||
+      evictedThreadMeta.has(threadId);
+    if (!isKnownRoot) {
+      const err = new Error(`Thread "${threadId}" is not managed in this daemon instance; run \`resume ${threadId}\` first.`);
+      err.statusCode = 409;
+      throw err;
+    }
+    // Re-ensure lightweight managed_root identity exists if only threadOwners/evictedThreadMeta knew it
+    if (!ident) {
+      commitManagedRootIdentity(threadId, {});
+    }
+  }
+
+  function assertRoutingGenUnchanged(threadId, capturedGen, actionName) {
+    if (getThreadRoutingGen(threadId) !== capturedGen) {
+      const err = new Error(`Thread "${threadId}" root routing was revoked during "${actionName}".`);
+      err.statusCode = 409;
+      throw err;
+    }
+    const ident = threadIdentities.get(threadId);
+    if (!ident || ident.kind !== "managed_root" || ident.sourceVerified === false) {
+      const err = new Error(`Thread "${threadId}" is no longer a verified controllable top-level managed thread during "${actionName}".`);
+      err.statusCode = 409;
+      throw err;
+    }
+  }
+
+  function isMethodUnsupportedRpcError(err) {
+    const rpcErr = err?.rpcError;
+    if (!rpcErr || typeof rpcErr !== "object") return false;
+    if (rpcErr.code === -32601) return true;
+    return /method not found|unknown method|unsupported method/i.test(String(rpcErr.message || ""));
+  }
 
   try {
     if (url.pathname === "/inbox" && req.method === "POST") {
@@ -4132,18 +5787,38 @@ async function handleApi(req, res) {
     }
 
     if (url.pathname === "/threads" && req.method === "GET") {
-      const limit = Number(url.searchParams.get("limit") || 15);
+      const targetLimit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 15)));
       const cwd = url.searchParams.get("cwd") || undefined;
-      const params = { limit };
-      if (cwd) params.cwd = cwd;
-      const data = await rpcCall("thread/list", params);
-      const items = (data.data || data.threads || []).map((t) => ({
-        id: t.id,
-        name: t.name || t.preview?.slice(0, 60) || "",
-        cwd: t.cwd || null,
-        updatedAt: t.updatedAt || null,
-        localStatus: threads.get(t.id)?.status || null,
-      }));
+      const items = [];
+      const seenIds = new Set();
+      let cursor = undefined;
+      const maxPages = 5;
+      for (let page = 0; page < maxPages && items.length < targetLimit; page += 1) {
+        const params = { limit: Math.min(100, Math.max(targetLimit * 2, 20)) };
+        if (cwd) params.cwd = cwd;
+        if (cursor) params.cursor = cursor;
+        const data = await rpcCall("thread/list", params);
+        const batch = data.data || data.threads || [];
+        for (const t of batch) {
+          if (!t?.id || seenIds.has(t.id)) continue;
+          seenIds.add(t.id);
+          const src = parseSessionSource(t.source);
+          if (src.kind === "subagent_spawn" || src.kind === "internal_ignored") continue;
+          const localIdent = threadIdentities.get(t.id);
+          if (isSubagentOrIgnoredKind(localIdent?.kind)) continue;
+          items.push({
+            id: t.id,
+            name: t.name || t.preview?.slice(0, 60) || "",
+            cwd: t.cwd || null,
+            updatedAt: t.updatedAt || null,
+            localStatus: threads.get(t.id)?.status || null,
+          });
+          if (items.length >= targetLimit) break;
+        }
+        const nextCursor = data.nextCursor || data.cursor || null;
+        if (!nextCursor || nextCursor === cursor || batch.length === 0) break;
+        cursor = nextCursor;
+      }
       return jsonResponse(res, 200, { threads: items });
     }
 
@@ -4163,26 +5838,41 @@ async function handleApi(req, res) {
       if (body.ephemeral !== undefined) startParams.ephemeral = Boolean(body.ephemeral);
       if (body.baseInstructions) startParams.baseInstructions = body.baseInstructions;
 
-      const thRes = await rpcCall("thread/start", startParams);
+      activeAdmissionOps += 1;
+      let thRes;
+      try {
+        thRes = await rpcCall("thread/start", startParams);
+      } finally {
+        activeAdmissionOps = Math.max(0, activeAdmissionOps - 1);
+      }
       const threadId = thRes.thread?.id || thRes.threadId || thRes.id;
 
       const result = await withThreadLock(threadId, async () => {
-        const st = getThreadState(threadId);
-        // Bind notification routing synchronously BEFORE turn/start RPC
-        bindNewThreadOwner(st, body.ownerConversationId);
-        st.cwd = thRes.cwd || thRes.thread?.cwd || body.cwd || null;
-        st.model = thRes.model || body.model || null;
+        const effCwd = thRes.cwd || thRes.thread?.cwd || body.cwd || null;
+        const effModel = thRes.model || body.model || null;
         const startRespEffort = extractResponseEffort(thRes);
-        st.effort = startRespEffort !== undefined ? startRespEffort : null;
-        st.sandbox = normalizeSandboxPolicy(thRes.sandbox) || body.sandbox || null;
-        st.approvalPolicy = normalizeApprovalPolicy(thRes.approvalPolicy) || body.approvalPolicy || null;
+        const effEffort = startRespEffort !== undefined ? startRespEffort : null;
+        const effSandbox = normalizeSandboxPolicy(thRes.sandbox) || body.sandbox || null;
+        const effApproval = normalizeApprovalPolicy(thRes.approvalPolicy) || body.approvalPolicy || null;
 
-        if (body.name) {
-          st.name = body.name;
-          try {
-            await rpcCall("thread/name/set", { threadId, name: body.name });
-          } catch {}
-        }
+        // Commit identity, owner, metadata, and replay buffered early events synchronously BEFORE any await (e.g. thread/name/set)
+        commitManagedRootIdentity(threadId, {
+          name: body.name || thRes.thread?.name || null,
+          cwd: effCwd,
+          model: effModel,
+          effort: effEffort,
+          sandbox: effSandbox,
+          approvalPolicy: effApproval,
+        });
+        const st = getThreadState(threadId);
+        bindNewThreadOwner(st, body.ownerConversationId);
+        st.cwd = effCwd;
+        st.model = effModel;
+        st.effort = effEffort;
+        st.sandbox = effSandbox;
+        st.approvalPolicy = effApproval;
+        if (body.name) st.name = body.name;
+        syncIdentityMetadata(st);
 
         appendThreadLog(st, {
           kind: "thread_meta",
@@ -4196,6 +5886,15 @@ async function handleApi(req, res) {
         });
 
         const cursorBefore = st.nextSeq - 1;
+        replayPendingBuffer(threadId, st, { upstreamStatusType: thRes.thread?.status?.type || null });
+        tryResolvePendingSubagents();
+
+        if (body.name) {
+          try {
+            await rpcCall("thread/name/set", { threadId, name: body.name });
+          } catch {}
+        }
+
         let turnId = null;
         if (body.prompt) {
           const turnParams = {
@@ -4232,6 +5931,7 @@ async function handleApi(req, res) {
           turnId,
           cursor: formatCursor(cursorBefore),
           status: st.status,
+          ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
           logPath: st.logPath,
         };
       });
@@ -4247,14 +5947,190 @@ async function handleApi(req, res) {
       const reqMode = validateMode(body.mode);
       const reqConvId = normalizeConversationId(body.ownerConversationId);
 
+      const preIdent = threadIdentities.get(body.threadId);
+      if (isSubagentOrIgnoredKind(preIdent?.kind)) {
+        return jsonResponse(res, 409, {
+          error: `Thread "${body.threadId}" is a read-only subagent or internal thread and cannot be resumed as a top-level thread.`,
+        });
+      }
+
       const out = await withThreadLock(body.threadId, async () => {
+        // Re-check inside lock before issuing RPC (P0 #1)
+        const lockIdentBefore = threadIdentities.get(body.threadId);
+        if (isSubagentOrIgnoredKind(lockIdentBefore?.kind)) {
+          const err = new Error(`Thread "${body.threadId}" is a read-only subagent or internal thread and cannot be resumed as a top-level thread.`);
+          err.statusCode = 409;
+          throw err;
+        }
+        const resumeConnGen = codexConnGen;
+        const wasAlreadyManagedRoot = lockIdentBefore?.kind === "managed_root";
+        // R4 P0 #1: Distinguish verified roots from provisional source-less roots so a second /resume never permanently verifies without positive top-level evidence
+        const wasAlreadyVerifiedRoot = wasAlreadyManagedRoot && lockIdentBefore.sourceVerified !== false;
+        const reservedBuf = !wasAlreadyManagedRoot ? getOrCreatePendingBuffer(body.threadId, { forResume: true }) : null;
+        if (reservedBuf) reservedBuf.reservedByResume = true;
+
         const params = { threadId: body.threadId, excludeTurns: true };
         if (body.cwd) params.cwd = body.cwd;
         if (body.model) params.model = body.model;
         if (body.sandbox) params.sandbox = body.sandbox;
         if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
 
-        const resData = await rpcCall("thread/resume", params);
+        activeAdmissionOps += 1;
+        let resData;
+        try {
+          resData = await rpcCall("thread/resume", params);
+        } catch (err) {
+          if (reservedBuf) {
+            reservedBuf.reservedByResume = false;
+            if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_rpc_failed");
+          }
+          throw err;
+        } finally {
+          activeAdmissionOps = Math.max(0, activeAdmissionOps - 1);
+        }
+        if (reservedBuf) reservedBuf.reservedByResume = false;
+
+        // Re-read current identity AFTER RPC await (P0 #1): thread/started arriving mid-RPC may have committed subagent/ignored
+        const identAfterRpc = threadIdentities.get(body.threadId);
+        if (isSubagentOrIgnoredKind(identAfterRpc?.kind)) {
+          const err = new Error(`Thread "${body.threadId}" was classified as ${identAfterRpc.kind} during resume and cannot be promoted to a top-level thread.`);
+          err.statusCode = 409;
+          throw err;
+        }
+
+        // 1. Validate response ID, source (never promote subagent/internal to managed_root), and effective constraints
+        const respTid = resData.thread?.id || resData.threadId || body.threadId;
+        if (respTid && respTid !== body.threadId) {
+          if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_id_mismatch");
+          const err = new Error(`Resume threadId mismatch: requested=${body.threadId} returned=${respTid}`);
+          err.statusCode = 409;
+          throw err;
+        }
+
+        const respSource = parseSessionSource(resData.thread?.source ?? resData.source);
+        let bufSource = pendingThreadBuffers.get(body.threadId)?.sourceHint || null;
+        let readSource = { kind: "unknown", rawKind: null };
+
+        // R3 P0 #1 + R4 P0 #1 + R4 P1 #2:
+        // Probe thread/read whenever root is NOT yet verified and source is still unknown.
+        // Only fall back on explicit unsupported-method RPC error; propagate transport/timeout/teardown errors!
+        if (!wasAlreadyVerifiedRoot && respSource.kind === "unknown" && (!bufSource || bufSource.kind === "unknown")) {
+          if (reservedBuf) reservedBuf.reservedByResume = true;
+          activeAdmissionOps += 1;
+          try {
+            const readData = await rpcCall("thread/read", { threadId: body.threadId, includeTurns: false }, 5000);
+            readSource = parseSessionSource(readData?.thread?.source ?? readData?.source);
+          } catch (readErr) {
+            const sameLiveConn = Boolean(codexReady && !activeCodexConn?.terminal && codexConnGen === resumeConnGen);
+            if (!sameLiveConn || !isMethodUnsupportedRpcError(readErr)) {
+              if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_read_failed");
+              throw readErr;
+            }
+          } finally {
+            activeAdmissionOps = Math.max(0, activeAdmissionOps - 1);
+            if (reservedBuf) reservedBuf.reservedByResume = false;
+          }
+          const identAfterRead = threadIdentities.get(body.threadId);
+          if (isSubagentOrIgnoredKind(identAfterRead?.kind)) {
+            const err = new Error(`Thread "${body.threadId}" was classified as ${identAfterRead.kind} during resume verification and cannot be promoted to a top-level thread.`);
+            err.statusCode = 409;
+            throw err;
+          }
+          bufSource = pendingThreadBuffers.get(body.threadId)?.sourceHint || bufSource;
+        }
+
+        const effectiveSource =
+          respSource.kind !== "unknown"
+            ? respSource
+            : readSource.kind !== "unknown"
+            ? readSource
+            : bufSource && bufSource.kind !== "unknown"
+            ? bufSource
+            : { kind: "unknown", rawKind: null };
+        const badSource =
+          respSource.kind === "subagent_spawn" ||
+          respSource.kind === "internal_ignored" ||
+          readSource.kind === "subagent_spawn" ||
+          readSource.kind === "internal_ignored" ||
+          bufSource?.kind === "subagent_spawn" ||
+          bufSource?.kind === "internal_ignored";
+        if (badSource && !wasAlreadyVerifiedRoot) {
+          const detectedSource =
+            respSource.kind === "subagent_spawn" || respSource.kind === "internal_ignored"
+              ? respSource
+              : readSource.kind === "subagent_spawn" || readSource.kind === "internal_ignored"
+              ? readSource
+              : bufSource;
+          if (detectedSource.kind === "internal_ignored") {
+            if (wasAlreadyManagedRoot) {
+              revokeProvisionalRootRouting(body.threadId, "Thread reclassified as internal_ignored during resume");
+              appendRevocationLogIfExists(body.threadId, {
+                classification: "ignored",
+                isSubagent: false,
+                sourceVerified: true,
+                sourceKind: detectedSource.rawKind || "internal",
+              });
+              threads.delete(body.threadId);
+            }
+            threadIdentities.set(body.threadId, { kind: "ignored", sourceKind: detectedSource.rawKind || "internal" });
+            discardPendingBuffer(body.threadId, "resume_rejected_internal");
+            if (wasAlreadyManagedRoot) {
+              reevaluateDescendantsOf(body.threadId, "Ancestor reclassified as internal_ignored during resume");
+              tryResolvePendingSubagents();
+            }
+          } else {
+            // Try resolving as managed subagent if parent is known; otherwise persist minimal exclusion record only
+            const parentId = detectedSource.parentThreadId || null;
+            const parentRes = parentId ? resolveManagedRootForChild(parentId, body.threadId) : { status: "ignored" };
+            if (parentRes.status === "managed") {
+              commitManagedSubagent(body.threadId, {
+                parentThreadId: parentId,
+                rootParentThreadId: parentRes.rootParentThreadId,
+                depth: detectedSource.depth ?? parentRes.depth,
+                agentPath: detectedSource.agentPath || null,
+                agentNickname: detectedSource.agentNickname || null,
+                agentRole: detectedSource.agentRole || null,
+              });
+              if (wasAlreadyManagedRoot) {
+                reevaluateDescendantsOf(body.threadId, "Ancestor reclassified as subagent during resume");
+                tryResolvePendingSubagents();
+              }
+            } else {
+              if (wasAlreadyManagedRoot) {
+                revokeProvisionalRootRouting(body.threadId, "Thread reclassified as subagent during resume");
+                appendRevocationLogIfExists(body.threadId, {
+                  classification: parentRes.status === "ignored" ? "ignored" : "unattached_subagent",
+                  isSubagent: true,
+                  parentThreadId: parentId,
+                  sourceVerified: true,
+                });
+                threads.delete(body.threadId);
+                threadIdentities.delete(body.threadId);
+              }
+              // Persist minimal negative subagent identity (no unbounded metadata) so subsequent retries omitting source still return 409
+              recordUnattachedSubagentIdentity(body.threadId, parentId);
+              discardPendingBuffer(body.threadId, "resume_rejected_subagent");
+              if (wasAlreadyManagedRoot) {
+                reevaluateDescendantsOf(body.threadId, "Ancestor reclassified as unattached subagent during resume");
+                tryResolvePendingSubagents();
+              }
+            }
+          }
+          const err = new Error(`Cannot resume subagent or internal thread "${body.threadId}" as a top-level managed thread.`);
+          err.statusCode = 409;
+          throw err;
+        }
+        // R4 P0 #1: Keep provisional root provisional unless positive top-level evidence arrived!
+        const sourceVerified = Boolean(wasAlreadyVerifiedRoot || effectiveSource.kind === "top_level");
+
+        // R4 P1 #2: Recheck that the SAME app-server connection is still live before committing any state/owner/log
+        if (!codexReady || activeCodexConn?.terminal || codexConnGen !== resumeConnGen) {
+          if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_conn_lost");
+          const err = new Error("Codex app-server connection is no longer live; aborting resume commit.");
+          err.statusCode = 503;
+          throw err;
+        }
+
         const effCwd = resData.cwd || resData.thread?.cwd || null;
         const effSandbox = normalizeSandboxPolicy(resData.sandbox);
         const effApproval = normalizeApprovalPolicy(resData.approvalPolicy);
@@ -4271,7 +6147,99 @@ async function handleApi(req, res) {
           mismatches.push(`cwd requested=${body.cwd} effective=${effCwd}`);
         }
 
-        const st = getThreadState(body.threadId);
+        if (mismatches.length > 0) {
+          if (!wasAlreadyManagedRoot) {
+            discardPendingBuffer(body.threadId, "resume_constraint_mismatch");
+          }
+          const err = new Error(`Resume constraint mismatch (upstream kept loaded thread settings): ${mismatches.join("; ")}`);
+          err.statusCode = 409;
+          throw err;
+        }
+
+        // 2. Side-effect-free activity view combining existing state, upstream snapshot, and buffered early events
+        const existingSt = threads.get(body.threadId) || null;
+        const existingOwnerRec = threadOwners.get(body.threadId) || null;
+        const currentOwnerId = existingSt ? existingSt.ownerConversationId : (existingOwnerRec?.ownerConversationId ?? null);
+        const currentOwnerGen = existingSt ? existingSt.ownerGen : (existingOwnerRec?.ownerGen ?? 0);
+        const activityView = computeBufferedActivityView(body.threadId, resData, existingSt);
+
+        // R5 P0: Unverified provisional roots stay strictly observation-only — NEVER bind owner or send prompts!
+        if (!sourceVerified) {
+          if (body.prompt) {
+            if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_provisional_prompt_rejected");
+            const err = new Error(
+              `Cannot send prompt via resume on thread "${body.threadId}" before top-level source identity is confirmed.`
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+          if (body.claimOwner) {
+            if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_provisional_claim_rejected");
+            const err = new Error(
+              `Cannot claim ownership of thread "${body.threadId}" before top-level source identity is confirmed.`
+            );
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+
+        // 3. Synchronous ownership claim/transfer checks BEFORE mutating state or replaying buffer
+        pruneExpiredBatchesAndNotifications();
+        let ownerAction = "none"; // "none" | "adopt_unowned" | "transfer_owned"
+        if (sourceVerified && reqConvId) {
+          if (!currentOwnerId) {
+            const hasWaiters = existingSt ? existingSt.waiters.size > 0 : false;
+            const hasBatch = hasActiveBatchForThread(body.threadId);
+            // Allow unowned adoption when NOT running/active-non-waiting/indeterminate (preserving unowned waiting-request takeover semantics!)
+            const canAdopt =
+              !activityView.running &&
+              !(activityView.activeTurnId && !activityView.waitingInput) &&
+              !activityView.indeterminate &&
+              !hasWaiters &&
+              !hasBatch;
+            if (canAdopt) {
+              ownerAction = "adopt_unowned";
+            } else if (body.claimOwner) {
+              if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_claim_busy");
+              const err = new Error("Cannot claim unowned thread while it has an active turn, waiter, or in-flight batch.");
+              err.statusCode = 409;
+              throw err;
+            }
+          } else if (currentOwnerId !== reqConvId && body.claimOwner) {
+            const reasons = [];
+            if (activityView.running || activityView.waitingInput || activityView.activeTurnId || activityView.indeterminate) {
+              reasons.push(`status=${activityView.running ? "running" : activityView.waitingInput ? "waiting_input" : "active"}`);
+            }
+            if (activityView.hasPendingRequest) reasons.push("pending_requests");
+            if (existingSt?.hookNotifications.some((n) => n.ownerGen === currentOwnerGen && !n.retired)) reasons.push("unacked_notifications");
+            if (existingSt && existingSt.overflowTotal > existingSt.overflowAckedThrough) reasons.push("unreported_overflow");
+            if (hasActiveBatchForThread(body.threadId)) reasons.push("active_batch");
+            if (existingSt && Array.from(existingSt.waiters).some((w) => isEligibleWaiterBase(existingSt, w))) reasons.push("active_owner_waiter");
+            if (reasons.length > 0) {
+              const err = new Error(`Cannot claim owned thread until it is clean (${reasons.join(", ")}).`);
+              err.statusCode = 409;
+              throw err;
+            }
+            ownerAction = "transfer_owned";
+          }
+        } else if (body.claimOwner) {
+          if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_claim_no_conv");
+          const err = new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId).");
+          err.statusCode = 400;
+          throw err;
+        }
+
+        // 4. Commit managed_root identity, metadata, and owner synchronously
+        commitManagedRootIdentity(body.threadId, {
+          sourceVerified,
+          sourceKind: effectiveSource.rawKind || (sourceVerified ? "top_level" : "unknown"),
+          name: resData.thread?.name || existingSt?.name || null,
+          cwd: effCwd || existingSt?.cwd || null,
+          model: resData.model || existingSt?.model || null,
+          sandbox: effSandbox || existingSt?.sandbox || null,
+          approvalPolicy: effApproval || existingSt?.approvalPolicy || null,
+        });
+        const st = getThreadState(body.threadId, { recoverCold: true });
         const prevModel = st.model;
         const nextModel = resData.model || st.model;
         const resumeRespEffort = extractResponseEffort(resData);
@@ -4292,79 +6260,43 @@ async function handleApi(req, res) {
           st.hasUnobservedActiveTurn = false;
         }
 
-        if (mismatches.length > 0) {
-          const err = new Error(`Resume constraint mismatch (upstream kept loaded thread settings): ${mismatches.join("; ")}`);
-          err.statusCode = 409;
-          throw err;
-        }
-
-        // Synchronous ownership claim/transfer critical section (NO await between checks and commit)
-        pruneExpiredBatchesAndNotifications();
-        if (reqConvId) {
-          if (!st.ownerConversationId) {
-            if (
-              st.status !== "running" &&
-              st.waiters.size === 0 &&
-              !hasActiveBatchForThread(st.threadId)
-            ) {
-              st.ownerConversationId = reqConvId;
-              st.ownerGen = nextOwnerGen++;
-              resetWatchdogState(st, "cancelled");
-              setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
-              // Atomically migrate any live unowned requests/notifications to the new ownerGen
-              for (const r of pendingServerRequests.values()) {
-                if (r.threadId === st.threadId) {
-                  r.ownerGen = st.ownerGen;
-                  r.inboxRead = false;
-                }
-              }
-              for (const n of st.hookNotifications) {
-                n.ownerGen = st.ownerGen;
-                n.leaseBatchId = null;
-                n.leaseUntil = 0;
-              }
-              refreshConversationFlags(st.ownerConversationId);
-            } else if (body.claimOwner) {
-              const err = new Error("Cannot claim unowned thread while it has an active turn, waiter, or in-flight batch.");
-              err.statusCode = 409;
-              throw err;
+        if (ownerAction === "adopt_unowned") {
+          st.ownerConversationId = reqConvId;
+          st.ownerGen = nextOwnerGen++;
+          resetWatchdogState(st, "cancelled");
+          setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
+          for (const r of pendingServerRequests.values()) {
+            if (r.threadId === st.threadId) {
+              r.ownerGen = st.ownerGen;
+              r.inboxRead = false;
             }
-          } else if (st.ownerConversationId !== reqConvId && body.claimOwner) {
-            const reasons = [];
-            if (st.activeTurnId || st.status === "running" || st.status === "waiting_input") {
-              reasons.push(`status=${st.status}`);
-            }
-            if (listPendingRequests(st.threadId).length > 0) reasons.push("pending_requests");
-            if (st.hookNotifications.some((n) => n.ownerGen === st.ownerGen && !n.retired)) reasons.push("unacked_notifications");
-            if (st.overflowTotal > st.overflowAckedThrough) reasons.push("unreported_overflow");
-            if (hasActiveBatchForThread(st.threadId)) reasons.push("active_batch");
-            if (Array.from(st.waiters).some((w) => isEligibleWaiterBase(st, w))) reasons.push("active_owner_waiter");
-            if (reasons.length > 0) {
-              const err = new Error(`Cannot claim owned thread until it is clean (${reasons.join(", ")}).`);
-              err.statusCode = 409;
-              throw err;
-            }
-            const oldOwner = st.ownerConversationId;
-            st.ownerConversationId = reqConvId;
-            st.ownerGen = nextOwnerGen++;
-            resetWatchdogState(st, "cancelled");
-            st.hookNotifications = [];
-            st.overflowTotal = 0;
-            st.overflowAckedThrough = 0;
-            st.overflowUpdatedAtMs = 0;
-            setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
-            refreshConversationFlags(oldOwner);
-            refreshConversationFlags(st.ownerConversationId);
           }
-        } else if (body.claimOwner) {
-          const err = new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId).");
-          err.statusCode = 400;
-          throw err;
+          for (const n of st.hookNotifications) {
+            n.ownerGen = st.ownerGen;
+            n.leaseBatchId = null;
+            n.leaseUntil = 0;
+          }
+          refreshConversationFlags(st.ownerConversationId);
+        } else if (ownerAction === "transfer_owned") {
+          const oldOwner = st.ownerConversationId;
+          st.ownerConversationId = reqConvId;
+          st.ownerGen = nextOwnerGen++;
+          resetWatchdogState(st, "cancelled");
+          st.hookNotifications = [];
+          st.overflowTotal = 0;
+          st.overflowAckedThrough = 0;
+          st.overflowUpdatedAtMs = 0;
+          setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
+          if (oldOwner) refreshConversationFlags(oldOwner);
+          refreshConversationFlags(st.ownerConversationId);
         }
+        syncIdentityMetadata(st);
 
         appendThreadLog(st, {
           kind: "thread_meta",
           action: "resume",
+          classification: sourceVerified ? "root" : "provisional_root",
+          sourceVerified,
           name: st.name,
           cwd: st.cwd,
           model: st.model,
@@ -4373,15 +6305,29 @@ async function handleApi(req, res) {
           approvalPolicy: st.approvalPolicy,
         });
 
+        // 5. Capture cursor BEFORE replaying buffered events so clients calling `wait --after` never miss replayed terminals
         const cursorBefore = st.nextSeq - 1;
+
+        // 6. Replay pending buffer synchronously and unlock any waiting child subagents
+        replayPendingBuffer(body.threadId, st, { upstreamStatusType: resumedStatusType });
+        tryResolvePendingSubagents();
+
         let turnId = null;
         if (body.prompt) {
+          const capturedRoutingGen = getThreadRoutingGen(body.threadId);
+          assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "resume_prompt");
           const turnParams = { threadId: body.threadId, input: makeTextInput(body.prompt) };
           if (body.model) turnParams.model = body.model;
           if (body.effort) turnParams.effort = body.effort;
           applyCollaborationMode(turnParams, body, st);
           const turnCtx = prepareTurnStartContext(st, body);
           const tRes = await rpcCall("turn/start", turnParams);
+          assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "resume_prompt");
+          if (threads.get(body.threadId) !== st) {
+            const err = new Error(`Thread "${body.threadId}" state changed during resume prompt.`);
+            err.statusCode = 409;
+            throw err;
+          }
           turnId = tRes.turn?.id || tRes.turnId || null;
           const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
           if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
@@ -4406,6 +6352,8 @@ async function handleApi(req, res) {
           cursor: formatCursor(cursorBefore),
           status: st.status,
           ownerConversationId: st.ownerConversationId,
+          ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
+          ...(st.hasUnobservedActiveTurn ? { hasUnobservedActiveTurn: true } : {}),
           effective: { cwd: st.cwd, sandbox: st.sandbox, approvalPolicy: st.approvalPolicy, model: st.model, effort: st.effort },
           logPath: st.logPath,
         };
@@ -4416,6 +6364,12 @@ async function handleApi(req, res) {
     if (url.pathname === "/fork" && req.method === "POST") {
       const body = await readJsonBody(req);
       if (!body.threadId) return jsonResponse(res, 400, { error: "threadId required" });
+      const srcIdent = threadIdentities.get(body.threadId);
+      if (isSubagentOrIgnoredKind(srcIdent?.kind) || (srcIdent?.kind === "managed_root" && srcIdent.sourceVerified === false)) {
+        return jsonResponse(res, 409, {
+          error: `Thread "${body.threadId}" is a read-only subagent, internal, or unverified provisional thread and cannot be forked.`,
+        });
+      }
       const reqMode = validateMode(body.mode);
 
       const params = { threadId: body.threadId, excludeTurns: true };
@@ -4425,12 +6379,19 @@ async function handleApi(req, res) {
       if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
       if (body.ephemeral !== undefined) params.ephemeral = Boolean(body.ephemeral);
 
-      const resData = await rpcCall("thread/fork", params);
+      activeAdmissionOps += 1;
+      let resData;
+      try {
+        resData = await rpcCall("thread/fork", params);
+      } finally {
+        activeAdmissionOps = Math.max(0, activeAdmissionOps - 1);
+      }
       const newThreadId = resData.thread?.id || resData.threadId || resData.id;
       const effCwd = resData.cwd || resData.thread?.cwd || null;
       const effSandbox = normalizeSandboxPolicy(resData.sandbox);
       const effApproval = normalizeApprovalPolicy(resData.approvalPolicy);
 
+      // Check effective constraints BEFORE committing identity, owner, or logs (never admit on 409)
       const mismatches = [];
       if (body.sandbox && effSandbox && normalizeSandboxPolicy(body.sandbox) !== effSandbox) {
         mismatches.push(`sandbox requested=${body.sandbox} effective=${effSandbox}`);
@@ -4442,6 +6403,9 @@ async function handleApi(req, res) {
         mismatches.push(`cwd requested=${body.cwd} effective=${effCwd}`);
       }
       if (mismatches.length > 0) {
+        if (newThreadId) {
+          discardPendingBuffer(newThreadId, "fork_constraint_mismatch");
+        }
         const err = new Error(`Fork constraint mismatch: ${mismatches.join("; ")}`);
         err.statusCode = 409;
         err.extra = { threadId: newThreadId, stage: "constraint_check" };
@@ -4449,30 +6413,36 @@ async function handleApi(req, res) {
       }
 
       const out = await withThreadLock(newThreadId, async () => {
+        const nextForkModel = resData.model || null;
+        const forkRespEffort = extractResponseEffort(resData);
+        const sourceSt = threads.get(body.threadId);
+        const effEffort =
+          forkRespEffort !== undefined
+            ? forkRespEffort
+            : sourceSt && nextForkModel && sourceSt.model && nextForkModel === sourceSt.model
+            ? sourceSt.effort || null
+            : null;
+        const effName = body.name || resData.thread?.name || null;
+
+        // Commit identity, owner, metadata, cursorBefore, and buffer replay BEFORE awaiting thread/name/set
+        commitManagedRootIdentity(newThreadId, {
+          name: effName,
+          cwd: effCwd,
+          model: nextForkModel,
+          effort: effEffort,
+          sandbox: effSandbox,
+          approvalPolicy: effApproval,
+        });
         const st = getThreadState(newThreadId);
         // Bind routing ONLY on the new forked thread (source thread stays untouched)
         bindNewThreadOwner(st, body.ownerConversationId);
         st.cwd = effCwd || st.cwd;
-        const nextForkModel = resData.model || st.model;
-        const forkRespEffort = extractResponseEffort(resData);
-        const sourceSt = threads.get(body.threadId);
-        st.model = nextForkModel;
-        if (forkRespEffort !== undefined) {
-          st.effort = forkRespEffort;
-        } else if (sourceSt && nextForkModel && sourceSt.model && nextForkModel === sourceSt.model) {
-          st.effort = sourceSt.effort || null;
-        } else {
-          st.effort = null;
-        }
+        st.model = nextForkModel || st.model;
+        st.effort = effEffort;
         st.sandbox = effSandbox || st.sandbox;
         st.approvalPolicy = effApproval || st.approvalPolicy;
-        st.name = body.name || resData.thread?.name || st.name;
-
-        if (body.name) {
-          try {
-            await rpcCall("thread/name/set", { threadId: newThreadId, name: body.name });
-          } catch {}
-        }
+        st.name = effName || st.name;
+        syncIdentityMetadata(st);
 
         appendThreadLog(st, {
           kind: "thread_meta",
@@ -4487,6 +6457,15 @@ async function handleApi(req, res) {
         });
 
         const cursorBefore = st.nextSeq - 1;
+        replayPendingBuffer(newThreadId, st, { upstreamStatusType: resData.thread?.status?.type || null });
+        tryResolvePendingSubagents();
+
+        if (body.name) {
+          try {
+            await rpcCall("thread/name/set", { threadId: newThreadId, name: body.name });
+          } catch {}
+        }
+
         let turnId = null;
         if (body.prompt) {
           const turnParams = { threadId: newThreadId, input: makeTextInput(body.prompt) };
@@ -4524,6 +6503,7 @@ async function handleApi(req, res) {
           turnId,
           cursor: formatCursor(cursorBefore),
           status: st.status,
+          ...(st.observationIncomplete ? { observationIncomplete: true } : {}),
           effective: { cwd: st.cwd, sandbox: st.sandbox, approvalPolicy: st.approvalPolicy, model: st.model, effort: st.effort },
           logPath: st.logPath,
         };
@@ -4536,9 +6516,13 @@ async function handleApi(req, res) {
       if (!body.threadId || !body.prompt) {
         return jsonResponse(res, 400, { error: "threadId and prompt required" });
       }
+      assertControllableManagedRoot(body.threadId, "send");
       const reqMode = validateMode(body.mode);
       const out = await withThreadLock(body.threadId, async () => {
-        const st = getThreadState(body.threadId);
+        // R4 P0 #2: Recheck authority inside lock and fence in-flight RPC commit with routingGen
+        assertControllableManagedRoot(body.threadId, "send");
+        const capturedRoutingGen = getThreadRoutingGen(body.threadId);
+        const st = getThreadState(body.threadId, { recoverCold: true });
         const cursorBefore = st.nextSeq - 1;
         const turnParams = {
           threadId: body.threadId,
@@ -4552,6 +6536,12 @@ async function handleApi(req, res) {
 
         const turnCtx = prepareTurnStartContext(st, body);
         const tRes = await rpcCall("turn/start", turnParams);
+        assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "send");
+        if (threads.get(body.threadId) !== st) {
+          const err = new Error(`Thread "${body.threadId}" state was revoked during send.`);
+          err.statusCode = 409;
+          throw err;
+        }
         const turnId = tRes.turn?.id || tRes.turnId || null;
         const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
         if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
@@ -4583,9 +6573,20 @@ async function handleApi(req, res) {
       if (!body.threadId || !body.prompt) {
         return jsonResponse(res, 400, { error: "threadId and prompt required" });
       }
+      assertControllableManagedRoot(body.threadId, "steer");
       const out = await withThreadLock(body.threadId, async () => {
-        const st = getThreadState(body.threadId);
+        // R4 P0 #2: Recheck authority inside lock and fence in-flight steer & fallback turn/start with routingGen
+        assertControllableManagedRoot(body.threadId, "steer");
+        const capturedRoutingGen = getThreadRoutingGen(body.threadId);
         const explicitTurnId = body.expectedTurnId !== undefined ? body.expectedTurnId : null;
+        if (!threads.has(body.threadId) && coldEvictedThreads.has(body.threadId)) {
+          if (!body.fallbackSend || explicitTurnId) {
+            const err = new Error("No active turn to steer (thread is idle). Use `send` or pass --fallback-send (without --turn-id).");
+            err.statusCode = 409;
+            throw err;
+          }
+        }
+        const st = getThreadState(body.threadId, { recoverCold: Boolean(body.fallbackSend && !explicitTurnId) });
         const expectedTurnId = explicitTurnId || st.activeTurnId;
 
         if (explicitTurnId && st.activeTurnId && explicitTurnId !== st.activeTurnId) {
@@ -4602,6 +6603,12 @@ async function handleApi(req, res) {
               threadId: body.threadId,
               input: makeTextInput(body.prompt),
             });
+            assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
+            if (threads.get(body.threadId) !== st) {
+              const err = new Error(`Thread "${body.threadId}" state was revoked during steer fallback.`);
+              err.statusCode = 409;
+              throw err;
+            }
             const turnId = tRes.turn?.id || tRes.turnId || null;
             const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
             if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
@@ -4636,6 +6643,12 @@ async function handleApi(req, res) {
             expectedTurnId,
             input: makeTextInput(body.prompt),
           });
+          assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer");
+          if (threads.get(body.threadId) !== st) {
+            const err = new Error(`Thread "${body.threadId}" state was revoked during steer.`);
+            err.statusCode = 409;
+            throw err;
+          }
           appendThreadLog(st, { kind: "steer_sent", turnId: expectedTurnId, prompt: body.prompt });
           // Re-verify active turn & running state after await before crediting clocks
           if (st.activeTurnId === expectedTurnId && st.status === "running") {
@@ -4655,12 +6668,19 @@ async function handleApi(req, res) {
           // Only fall back when caller did NOT pin a specific turnId, no other turn is now active,
           // and the RPC error explicitly indicates no active turn (never on timeout or turn mismatch).
           if (body.fallbackSend && !explicitTurnId && !st.activeTurnId && isNoActiveTurnError(err)) {
+            assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
             const fbCursorBefore = st.nextSeq - 1;
             const turnCtx = prepareTurnStartContext(st, body, { model: st.model, effort: st.effort });
             const tRes = await rpcCall("turn/start", {
               threadId: body.threadId,
               input: makeTextInput(body.prompt),
             });
+            assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "steer_fallback");
+            if (threads.get(body.threadId) !== st) {
+              const e2 = new Error(`Thread "${body.threadId}" state was revoked during steer fallback.`);
+              e2.statusCode = 409;
+              throw e2;
+            }
             const turnId = tRes.turn?.id || tRes.turnId || null;
             const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
             if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
@@ -4693,12 +6713,21 @@ async function handleApi(req, res) {
     if (url.pathname === "/interrupt" && req.method === "POST") {
       const body = await readJsonBody(req);
       if (!body.threadId) return jsonResponse(res, 400, { error: "threadId required" });
+      assertControllableManagedRoot(body.threadId, "interrupt");
+      if (!threads.has(body.threadId) && coldEvictedThreads.has(body.threadId)) {
+        return jsonResponse(res, 200, { accepted: false, interrupted: false, reason: "no_active_turn", status: "idle" });
+      }
+      const capturedRoutingGen = getThreadRoutingGen(body.threadId);
       const st = getThreadState(body.threadId);
       const turnId = body.turnId !== undefined ? body.turnId : st.activeTurnId;
       if (turnId === null || turnId === undefined) {
         return jsonResponse(res, 200, { accepted: false, interrupted: false, reason: "no_active_turn", status: st.status });
       }
       await rpcCall("turn/interrupt", { threadId: body.threadId, turnId });
+      assertRoutingGenUnchanged(body.threadId, capturedRoutingGen, "interrupt");
+      if (threads.get(body.threadId) !== st) {
+        return jsonResponse(res, 409, { error: `Thread "${body.threadId}" state was revoked during interrupt.` });
+      }
       appendThreadLog(st, { kind: "supervisor_interrupt", turnId });
       return jsonResponse(res, 200, {
         accepted: true,
@@ -4717,17 +6746,26 @@ async function handleApi(req, res) {
           error: `Pending request "${reqId}" not found (already resolved, expired, or from a previous daemon instance).`,
         });
       }
-      if (entry.submitting || entry.replyClaimed) {
+      if (entry.submitting || entry.replyClaimed || entry.upstreamEntry?.replyClaimed) {
         return jsonResponse(res, 409, {
           error: `Pending request "${reqId}" is already being submitted by another client.`,
         });
       }
 
       const result = buildServerRequestResponse(entry, body);
-      const stBefore = getThreadState(entry.threadId);
+      const capturedRoutingGen = getThreadRoutingGen(entry.threadId);
+      const stBefore = threads.get(entry.threadId) || null;
+      const identBeforeRespond = threadIdentities.get(entry.threadId);
+      if (!stBefore || isSubagentOrIgnoredKind(identBeforeRespond?.kind) || identBeforeRespond?.sourceVerified === false) {
+        return jsonResponse(res, 409, { error: `Thread "${entry.threadId}" is not a verified controllable top-level root.` });
+      }
       const capturedTurnEpoch = stBefore.turnEpoch;
       entry.submitting = true;
       entry.replyClaimed = true;
+      if (entry.upstreamEntry) {
+        entry.upstreamEntry.replyClaimed = true;
+        entry.upstreamEntry.state = "reply_claimed";
+      }
       if (stBefore?.ownerConversationId) refreshConversationFlags(stBefore.ownerConversationId);
       try {
         await sendJsonRpcAsync({ jsonrpc: "2.0", id: entry.rpcId, result });
@@ -4736,6 +6774,10 @@ async function handleApi(req, res) {
         if (err && err.beforeWrite && !entry.retired && !entry.resolvedByServer && pendingServerRequests.get(reqId) === entry) {
           entry.submitting = false;
           entry.replyClaimed = false;
+          if (entry.upstreamEntry) {
+            entry.upstreamEntry.replyClaimed = false;
+            entry.upstreamEntry.state = "pending";
+          }
           const stRollback = threads.get(entry.threadId);
           if (stRollback?.ownerConversationId) refreshConversationFlags(stRollback.ownerConversationId);
         }
@@ -4743,12 +6785,26 @@ async function handleApi(req, res) {
       }
 
       entry.writeConfirmed = true;
+      if (entry.upstreamEntry) {
+        finalizeUpstreamRequest(entry.upstreamEntry, "finished");
+      }
       const stillInPending = pendingServerRequests.get(reqId) === entry;
       if (stillInPending) {
         pendingServerRequests.delete(reqId);
       }
 
-      const st = getThreadState(entry.threadId);
+      // R4 P0 #2: Never call getThreadState() after write if revocation retired the entry or deleted the thread!
+      const identAfterRespond = threadIdentities.get(entry.threadId);
+      const st = threads.get(entry.threadId) || null;
+      if (
+        getThreadRoutingGen(entry.threadId) !== capturedRoutingGen ||
+        isSubagentOrIgnoredKind(identAfterRespond?.kind) ||
+        !st
+      ) {
+        return jsonResponse(res, 409, {
+          error: `Thread "${entry.threadId}" routing was revoked while submitting response for "${reqId}".`,
+        });
+      }
       // Only update status & clocks if this turn has NOT been superseded and write succeeded
       if (!entry.retired && st.turnEpoch === capturedTurnEpoch) {
         const nowMono = performance.now();
@@ -4787,8 +6843,19 @@ async function handleApi(req, res) {
     if (url.pathname === "/wait" && req.method === "POST") {
       const body = await readJsonBody(req);
       if (!body.threadId) return jsonResponse(res, 400, { error: "threadId required" });
+      assertControllableManagedRoot(body.threadId, "wait", { allowProvisional: true });
       const { timeoutSec, stallTimeoutSec, timeoutReceiptMode } = parseWaitRequestParams(body);
       pruneExpiredBatchesAndNotifications();
+      // R2 P0 #3: Never let /wait resurrect a cold-evicted thread or strip its coldEvictedThreads protection
+      const coldRec = !threads.has(body.threadId) ? coldEvictedThreads.get(body.threadId) : null;
+      if (coldRec) {
+        return jsonResponse(res, 200, {
+          wakeup: "cursor_gap",
+          reason: "thread_evicted",
+          status: "idle",
+          nextCursor: formatCursor(Math.max(0, (coldRec.minNextSeq || 1) - 1)),
+        });
+      }
       const st = getThreadState(body.threadId);
       const { seq: afterSeq, provided: afterProvided, instanceMismatch } = parseCursor(body.after);
       const eventsFilter = body.events || "critical";
@@ -4877,26 +6944,6 @@ async function handleApi(req, res) {
         return jsonResponse(res, 200, payload);
       }
       return;
-    }
-
-    if (url.pathname === "/status" && req.method === "GET") {
-      const threadId = url.searchParams.get("threadId");
-      if (threadId) {
-        const st = getThreadState(threadId);
-        return jsonResponse(res, 200, {
-          instanceId: INSTANCE_ID,
-          summary: buildCompactSummary(st),
-          pendingRequests: listPendingRequests(threadId),
-        });
-      }
-      const list = Array.from(threads.values()).map((st) => buildCompactSummary(st));
-      return jsonResponse(res, 200, {
-        instanceId: INSTANCE_ID,
-        daemonPid: process.pid,
-        codexBin,
-        threads: list,
-        pendingRequests: listPendingRequests(),
-      });
     }
 
     if (url.pathname === "/history" && req.method === "GET") {
@@ -5065,7 +7112,21 @@ if (IDLE_TIMEOUT_MS > 0) {
   setInterval(() => {
     const now = Date.now();
     pruneExpiredBatchesAndNotifications(now);
-    // Evict long-idle threads from memory while preserving lightweight threadOwners & nextSeq
+    // Collect ancestor threadIds needed by any active/in-memory subagent so parent edges are never evicted out from under them
+    const protectedAncestors = new Set();
+    for (const st of threads.values()) {
+      if (st.isSubagent) {
+        let p = st.parentThreadId;
+        let hops = 0;
+        while (p && hops < MAX_SUBAGENT_DEPTH) {
+          protectedAncestors.add(p);
+          p = threadIdentities.get(p)?.parentThreadId || null;
+          hops += 1;
+        }
+        if (st.rootParentThreadId) protectedAncestors.add(st.rootParentThreadId);
+      }
+    }
+    // Evict long-idle threads from memory while preserving lightweight threadOwners, threadIdentities, monotonic nextSeq, and turn anti-replay sets
     for (const [tid, st] of threads.entries()) {
       const hasPending = listPendingRequests(tid).length > 0;
       const locked = threadLocks.has(tid);
@@ -5076,21 +7137,49 @@ if (IDLE_TIMEOUT_MS > 0) {
         !batched &&
         !hasPending &&
         !hasUnread &&
+        !protectedAncestors.has(tid) &&
         st.status !== "running" &&
         st.status !== "waiting_input" &&
         st.waiters.size === 0 &&
         now - st.updatedAt > IDLE_TIMEOUT_MS
       ) {
         cancelWatchdogTimers(st, "cancelled", { reschedule: false });
-        evictedThreadSeq.set(tid, st.nextSeq);
-        if (evictedThreadSeq.size > 500) {
-          const oldest = evictedThreadSeq.keys().next().value;
-          evictedThreadSeq.delete(oldest);
+        syncIdentityMetadata(st);
+        evictedThreadMeta.set(tid, {
+          nextSeq: st.nextSeq,
+          evictedBefore: true,
+          startedTurnIds: new Set(st.startedTurnIds),
+          completedTurnIds: new Set(st.completedTurnIds),
+          supersededTurnIds: new Set(st.supersededTurnIds),
+          lastTurnId: st.lastTurnId,
+          status: st.status,
+          updatedAt: st.updatedAt,
+          updatedAtIso: st.updatedAtIso,
+          cwd: st.cwd,
+          model: st.model,
+          effort: st.effort,
+          name: st.name,
+        });
+        if (evictedThreadMeta.size > MAX_EVICTED_META) {
+          for (const [oldTid, oldMeta] of evictedThreadMeta.entries()) {
+            if (protectedAncestors.has(oldTid) || listPendingRequests(oldTid).length > 0) continue;
+            evictedThreadMeta.delete(oldTid);
+            coldEvictedThreads.set(oldTid, {
+              minNextSeq: oldMeta.nextSeq || 1,
+              startedTurnIds: Array.from(oldMeta.startedTurnIds || []).slice(-MAX_TURN_HISTORY),
+              completedTurnIds: Array.from(oldMeta.completedTurnIds || []).slice(-MAX_TURN_HISTORY),
+              supersededTurnIds: Array.from(oldMeta.supersededTurnIds || []).slice(-MAX_TURN_HISTORY),
+            });
+            break;
+          }
         }
         threads.delete(tid);
       }
     }
     const busy =
+      pendingRpc.size > 0 ||
+      activeAdmissionOps > 0 ||
+      pendingThreadBuffers.size > 0 ||
       pendingServerRequests.size > 0 ||
       activeBatches.size > 0 ||
       threadLocks.size > 0 ||

@@ -2,69 +2,189 @@
  * Codex Supervisor Sidecar Panel Backend.
  * Read-only HTTP server using Antigravity's built-in SidecarApp SDK.
  * Reads persisted JSONL logs from ~/.gemini/cache/codex-supervisor/logs/,
- * enriches titles from ~/.codex/session_index.jsonl, and merges live status
- * from the running bridge daemon (if active) at zero LLM token cost.
+ * enriches titles from ~/.codex/session_index.jsonl and metadata from
+ * ~/.codex/state_5.sqlite (per-column PRAGMA fallback + lock backoff),
+ * and merges live status from the running bridge daemon at zero LLM token cost.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-
-const fallbackSdk = pathToFileURL(
-  path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "index.mjs")
-).href;
-const { SidecarApp, Response } = await import("sidecar_sdk").catch(() => import(fallbackSdk));
+import {
+  cleanPathPrefix,
+  formatSubagentLabels,
+  normalizeProjectInfo,
+  parseSessionSource,
+} from "../../skills/codex-supervisor/scripts/session-source.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const STATE_DIR = process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
-const LOGS_DIR = path.join(STATE_DIR, "logs");
-const STATE_FILE = path.join(STATE_DIR, "daemon.json");
-const CODEX_SESSION_INDEX = path.join(os.homedir(), ".codex", "session_index.jsonl");
-const CODEX_STATE_DB = path.join(os.homedir(), ".codex", "state_5.sqlite");
 const NO_STORE = { "Cache-Control": "no-store" };
+const MAX_ROOT_SESSIONS = 40;
+const SQLITE_BATCH_SIZE = 100;
+const MAX_SUBAGENT_DEPTH = 8;
+
+function getRuntimePaths() {
+  const stateDir = process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
+  const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  return {
+    stateDir,
+    logsDir: path.join(stateDir, "logs"),
+    stateFile: path.join(stateDir, "daemon.json"),
+    sessionIndex: path.join(codexHome, "session_index.jsonl"),
+    stateDb: process.env.CODEX_STATE_DB || path.join(codexHome, "state_5.sqlite"),
+  };
+}
 
 let sqliteMod = null;
 try {
   sqliteMod = await import("node:sqlite");
 } catch {}
 
-function cleanWinPath(p) {
-  if (!p) return null;
-  return String(p).replace(/^\\\\\?\\/, "");
+// ---------- Read-only SQLite Metadata Loader (PRAGMA per-column fallback + per-ID freshness + lock backoff) ----------
+const DB_CACHE_TTL_MS = 15_000;
+let dbTrustedMap = new Map(); // threadId -> { cwd, model, sourceInfo, agentNickname, agentRole, updatedAtMs }
+let dbMissingMap = new Map(); // threadId -> checkedAtMs (per-ID freshness for confirmed absence)
+let dbBackoffUntil = 0;
+let dbBackoffMs = 1500;
+let dbLastPath = "";
+let dbColumnsCache = { path: "", mtimeMs: -1, cols: null };
+
+function isSqliteLockError(err) {
+  const msg = String(err?.message || err || "").toLowerCase();
+  return msg.includes("busy") || msg.includes("locked") || err?.errcode === 5 || err?.errcode === 6;
 }
 
-// Read-only fallback for older logs that predate `thread_meta` logging (with negative cache)
-let dbMetaCache = { ts: 0, map: new Map() };
-function getCodexDbMetaMap(threadIds) {
-  if (!sqliteMod?.DatabaseSync || !threadIds.length) return dbMetaCache.map;
-  const now = Date.now();
-  const idSet = new Set(threadIds);
-  const missing = threadIds.some((id) => !dbMetaCache.map.has(id));
-  if (!missing && now - dbMetaCache.ts < 15_000) return dbMetaCache.map;
+function getSqliteColumns(db, dbPath, mtimeMs) {
+  if (dbColumnsCache.path === dbPath && dbColumnsCache.mtimeMs === mtimeMs && dbColumnsCache.cols) {
+    return dbColumnsCache.cols;
+  }
+  const rows = db.prepare("PRAGMA table_info(threads)").all();
+  const cols = new Set(rows.map((r) => String(r.name || "").toLowerCase()));
+  dbColumnsCache = { path: dbPath, mtimeMs, cols };
+  return cols;
+}
+
+export function getCodexDbMetaMap(
+  threadIds,
+  { dbPath = getRuntimePaths().stateDb, nowMs = Date.now(), cacheTtlMs = DB_CACHE_TTL_MS } = {}
+) {
+  if (dbPath !== dbLastPath) {
+    dbTrustedMap = new Map();
+    dbMissingMap = new Map();
+    dbBackoffUntil = 0;
+    dbBackoffMs = 1500;
+    dbColumnsCache = { path: "", mtimeMs: -1, cols: null };
+    dbLastPath = dbPath;
+  }
+
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const ttl = Number.isFinite(cacheTtlMs) && cacheTtlMs >= 0 ? cacheTtlMs : DB_CACHE_TTL_MS;
+  const uniqueIds = Array.from(new Set(threadIds.filter((id) => typeof id === "string" && id.length > 0)));
+  const isFreshHit = (id) => {
+    const r = dbTrustedMap.get(id);
+    return Boolean(r && now - r.updatedAtMs < ttl);
+  };
+  const isFreshMiss = (id) => {
+    const ts = dbMissingMap.get(id);
+    return ts !== undefined && now - ts < ttl;
+  };
+  const buildFreshMissingSet = () => new Set(uniqueIds.filter((id) => !dbTrustedMap.has(id) && isFreshMiss(id)));
+
+  if (!sqliteMod?.DatabaseSync || uniqueIds.length === 0) {
+    return { map: dbTrustedMap, dbAvailable: false, missingSet: new Set() };
+  }
+  if (!fs.existsSync(dbPath)) {
+    return { map: dbTrustedMap, dbAvailable: false, dbNotFound: true, missingSet: new Set() };
+  }
+
+  if (now < dbBackoffUntil) {
+    return { map: dbTrustedMap, dbAvailable: false, locked: true, missingSet: new Set() };
+  }
+  const staleIds = uniqueIds.filter((id) => !isFreshHit(id) && !isFreshMiss(id));
+  if (staleIds.length === 0) {
+    return { map: dbTrustedMap, dbAvailable: true, missingSet: buildFreshMissingSet() };
+  }
+
+  let db = null;
+  let anyBatchFailed = false;
+  let hadLockError = false;
   try {
-    if (!fs.existsSync(CODEX_STATE_DB)) return dbMetaCache.map;
-    const db = new sqliteMod.DatabaseSync(CODEX_STATE_DB, { readOnly: true });
-    try {
-      const placeholders = threadIds.map(() => "?").join(",");
-      const rows = db
-        .prepare(`SELECT id, cwd, model FROM threads WHERE id IN (${placeholders})`)
-        .all(...threadIds);
-      const nextMap = new Map();
-      for (const id of idSet) nextMap.set(id, null);
-      for (const r of rows) {
-        nextMap.set(r.id, {
-          cwd: cleanWinPath(r.cwd),
-          model: r.model || null,
-        });
-      }
-      dbMetaCache = { ts: now, map: nextMap };
-    } finally {
-      db.close();
+    const dbStat = fs.statSync(dbPath);
+    db = new sqliteMod.DatabaseSync(dbPath, { readOnly: true, timeout: 150 });
+    const cols = getSqliteColumns(db, dbPath, dbStat.mtimeMs);
+    if (!cols.has("id")) {
+      return { map: dbTrustedMap, dbAvailable: false, missingSet: buildFreshMissingSet() };
     }
-  } catch {}
-  return dbMetaCache.map;
+
+    const selectExprs = [
+      "id",
+      cols.has("cwd") ? "cwd" : "NULL AS cwd",
+      cols.has("model") ? "model" : "NULL AS model",
+      cols.has("source") ? "source" : "NULL AS source",
+      cols.has("agent_nickname") ? "agent_nickname" : "NULL AS agent_nickname",
+      cols.has("agent_role") ? "agent_role" : "NULL AS agent_role",
+    ].join(", ");
+
+    for (let i = 0; i < staleIds.length; i += SQLITE_BATCH_SIZE) {
+      const chunk = staleIds.slice(i, i + SQLITE_BATCH_SIZE);
+      const placeholders = chunk.map(() => "?").join(",");
+      try {
+        const rows = db
+          .prepare(`SELECT ${selectExprs} FROM threads WHERE id IN (${placeholders})`)
+          .all(...chunk);
+        const foundInChunk = new Set();
+        for (const r of rows) {
+          foundInChunk.add(r.id);
+          dbMissingMap.delete(r.id);
+          const sourceInfo = parseSessionSource(r.source);
+          const agentNickname = sourceInfo.agentNickname || (typeof r.agent_nickname === "string" && r.agent_nickname.trim() ? r.agent_nickname.trim() : null);
+          const agentRole = sourceInfo.agentRole || (typeof r.agent_role === "string" && r.agent_role.trim() ? r.agent_role.trim() : null);
+          dbTrustedMap.set(r.id, {
+            cwd: cleanPathPrefix(r.cwd),
+            model: r.model || null,
+            sourceInfo,
+            hasSourceColumn: cols.has("source"),
+            agentNickname,
+            agentRole,
+            updatedAtMs: now,
+          });
+        }
+        for (const id of chunk) {
+          if (!foundInChunk.has(id) && !dbTrustedMap.has(id)) {
+            dbMissingMap.set(id, now);
+          }
+        }
+      } catch (batchErr) {
+        anyBatchFailed = true;
+        if (isSqliteLockError(batchErr)) hadLockError = true;
+        // Preserve last trusted classification for failed batch
+        break;
+      }
+    }
+
+    if (!anyBatchFailed) {
+      dbBackoffMs = 1500;
+      dbBackoffUntil = 0;
+    } else if (hadLockError) {
+      dbBackoffUntil = now + dbBackoffMs;
+      dbBackoffMs = Math.min(10_000, dbBackoffMs * 2);
+    }
+    return { map: dbTrustedMap, dbAvailable: !anyBatchFailed, locked: hadLockError, missingSet: buildFreshMissingSet() };
+  } catch (err) {
+    const locked = isSqliteLockError(err);
+    if (locked) {
+      dbBackoffUntil = now + dbBackoffMs;
+      dbBackoffMs = Math.min(10_000, dbBackoffMs * 2);
+    }
+    return { map: dbTrustedMap, dbAvailable: false, locked, missingSet: buildFreshMissingSet() };
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
 }
 
 const STATIC = {
@@ -72,16 +192,20 @@ const STATIC = {
   "/app.js": ["app.js", "application/javascript; charset=utf-8"],
 };
 
-// ---------- Session Title Index (cached by mtime) ----------
-let indexCache = { mtimeMs: 0, size: 0, titles: new Map() };
-function getSessionTitleMap() {
+// ---------- Session Title Index (cached by path + mtime + size) ----------
+let indexCache = { path: "", mtimeMs: 0, size: 0, titles: new Map() };
+function getSessionTitleMap(sessionIndexPath = getRuntimePaths().sessionIndex) {
   try {
-    const st = fs.statSync(CODEX_SESSION_INDEX);
-    if (st.mtimeMs === indexCache.mtimeMs && st.size === indexCache.size) {
+    const st = fs.statSync(sessionIndexPath);
+    if (
+      sessionIndexPath === indexCache.path &&
+      st.mtimeMs === indexCache.mtimeMs &&
+      st.size === indexCache.size
+    ) {
       return indexCache.titles;
     }
     const titles = new Map();
-    const raw = fs.readFileSync(CODEX_SESSION_INDEX, "utf8");
+    const raw = fs.readFileSync(sessionIndexPath, "utf8");
     for (const line of raw.split(/\r?\n/)) {
       if (!line.trim()) continue;
       try {
@@ -89,20 +213,23 @@ function getSessionTitleMap() {
         if (j.id && j.thread_name) titles.set(j.id, j.thread_name);
       } catch {}
     }
-    indexCache = { mtimeMs: st.mtimeMs, size: st.size, titles };
+    indexCache = { path: sessionIndexPath, mtimeMs: st.mtimeMs, size: st.size, titles };
     return titles;
   } catch {
+    if (sessionIndexPath !== indexCache.path) {
+      indexCache = { path: sessionIndexPath, mtimeMs: 0, size: 0, titles: new Map() };
+    }
     return indexCache.titles;
   }
 }
 
 // ---------- Live Daemon Status (non-blocking, bounded full lifecycle) ----------
-function fetchLiveDaemonStatus() {
+function fetchLiveDaemonStatus(stateFile = getRuntimePaths().stateFile) {
   return new Promise((resolve) => {
     let state;
     try {
-      if (!fs.existsSync(STATE_FILE)) return resolve(null);
-      state = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
+      if (!fs.existsSync(stateFile)) return resolve(null);
+      state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
     } catch {
       return resolve(null);
     }
@@ -252,88 +379,273 @@ function resolveLiveModelSub(live, fallbackModel, fallbackEffort) {
   return formatModelSub(fallbackModel, fallbackEffort);
 }
 
-// Per-file parse cache keyed by threadId + file version + fallback meta
-const parsedLogCache = new Map();
+// ---------- Lightweight File-Version Index Cache (avoids full message parsing for non-active threads) ----------
+const logIndexCache = new Map(); // filePath -> { versionKey, summary }
+const parsedLogCache = new Map(); // filePath -> { cacheKey, parsed }
+const liveFirstSeenCache = new Map(); // threadId -> { iso, ms }
 
-function parseThreadLogCached(filePath, threadId, titleMap, liveMap, dbMetaMap) {
-  const st = fs.statSync(filePath);
-  const titleHint = titleMap.get(threadId) || null;
-  const dbFallback = dbMetaMap?.get(threadId) || null;
-  const cacheKey = `${st.mtimeMs}|${st.size}|${titleHint || ""}|${dbFallback?.cwd || ""}|${dbFallback?.model || ""}`;
-
-  let base = parsedLogCache.get(threadId);
-  if (!base || base.cacheKey !== cacheKey) {
-    base = {
-      cacheKey,
-      parsed: parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback),
-    };
-    parsedLogCache.set(threadId, base);
-    if (parsedLogCache.size > 100) {
-      const oldest = parsedLogCache.keys().next().value;
-      parsedLogCache.delete(oldest);
+function getStableLiveTimestamp(tid, live) {
+  const rawIso = live?.updatedAt || live?.lastActivityAt || null;
+  if (typeof rawIso === "string" && rawIso.trim()) {
+    const parsedMs = Date.parse(rawIso);
+    if (!Number.isNaN(parsedMs)) {
+      liveFirstSeenCache.set(tid, { iso: new Date(parsedMs).toISOString(), ms: parsedMs });
+      return { iso: new Date(parsedMs).toISOString(), ms: parsedMs };
     }
   }
-
-  // Overlay live daemon fields without mutating cached disk result
-  const live = liveMap.get(threadId);
-  const meta = { ...base.parsed.meta, isLive: Boolean(live), pendingRequestsCount: 0 };
-  let inFlightDraft = "";
-  let inFlightDraftItemIds = [];
-  if (live) {
-    meta.status = live.status || meta.status;
-    if (live.name) meta.name = live.name;
-    if (live.cwd) meta.cwd = cleanWinPath(live.cwd);
-    const prevMetaModel = meta.model;
-    const liveModel = live.model || meta.model || null;
-    const modelChanged = Boolean(live.model && prevMetaModel && live.model !== prevMetaModel);
-    let liveEffort;
-    if ("effort" in live) {
-      liveEffort = live.effort || null;
-    } else if (modelChanged) {
-      liveEffort = null;
-    } else {
-      liveEffort = meta.effort || null;
+  let cached = liveFirstSeenCache.get(tid);
+  if (!cached) {
+    const now = Date.now();
+    cached = { iso: new Date(now).toISOString(), ms: now };
+    liveFirstSeenCache.set(tid, cached);
+    if (liveFirstSeenCache.size > 400) {
+      const oldest = liveFirstSeenCache.keys().next().value;
+      liveFirstSeenCache.delete(oldest);
     }
-    meta.model = liveModel;
-    meta.effort = liveEffort;
-    meta.lastModelSub = resolveLiveModelSub(live, liveModel, liveEffort);
-    if (live.sandbox) meta.sandbox = live.sandbox;
-    inFlightDraft = live.inFlightDraft || "";
-    const rawDraftIds = Array.isArray(live.inFlightDraftItemIds)
-      ? live.inFlightDraftItemIds.filter((id) => typeof id === "string" && id.length > 0)
-      : [];
-    inFlightDraftItemIds = rawDraftIds;
-    meta.pendingRequestsCount = live.pendingRequestsCount || 0;
-    const activeItemsCount = Number(live.activeItemsTotal || 0);
-    const activeItemsArr = Array.isArray(live.activeItems) ? live.activeItems : [];
-    const hasNonMessageActiveItem =
-      activeItemsCount > activeItemsArr.length ||
-      activeItemsArr.some((it) => it && it.type !== "agentMessage");
-    if (inFlightDraft && rawDraftIds.length > 0) {
-      // Exact itemId check: only clear snapshot-race draft when EVERY draft itemId is already persisted on disk
-      const allCompleted = rawDraftIds.every((id) => base.parsed.completedMessageItemIds?.has(id));
-      if (allCompleted) {
-        inFlightDraft = "";
-        inFlightDraftItemIds = [];
-      }
-    }
-    meta.activeTurnFinalized = Boolean(
-      live.activeTurnId &&
-      !hasNonMessageActiveItem &&
-      base.parsed.finalizedTurns?.has(live.activeTurnId)
-    );
   }
-  return {
-    meta,
-    inFlightDraft,
-    inFlightDraftItemIds,
-    lastErrorText: base.parsed.lastErrorText,
-    messages: base.parsed.messages,
-  };
+  return cached;
 }
 
-function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
+function scanLogLightCached(filePath, st, threadId) {
+  const versionKey = `${st.mtimeMs}|${st.size}`;
+  const cached = logIndexCache.get(filePath);
+  if (cached && cached.versionKey === versionKey) {
+    return cached.summary;
+  }
+
   const raw = fs.readFileSync(filePath, "utf8");
+  const contentHash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  const lines = raw.split(/\r?\n/);
+
+  let hasThreadMeta = false;
+  let hasSupervisorPrompt = false;
+  let logClassification = null; // "root" | "provisional_root" | "subagent" | "unattached_subagent" | "ignored" | null
+  let isSubagent = null;
+  let parentThreadId = null;
+  let rootParentThreadId = null;
+  let depth = null;
+  let agentPath = null;
+  let agentNickname = null;
+  let agentRole = null;
+  let subagentKind = null;
+  let name = null;
+  let cwd = null;
+  let model = null;
+  let effort = null;
+  let hasExplicitEffortMeta = false;
+  let sandbox = null;
+  let approvalPolicy = null;
+  let status = "idle";
+  let lastModelSub = null;
+  let firstCoreText = "";
+  let coreCount = 0;
+  let narrationCount = 0;
+  let toolCount = 0;
+  let sawFileChangeDetail = false;
+  const lastFinalTextByTurn = new Map();
+
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+    } catch {
+      continue;
+    }
+    const kind = rec.kind;
+    if (kind === "thread_meta") {
+      hasThreadMeta = true;
+      const prevModel = model;
+      if (rec.classification === "ignored") {
+        logClassification = "ignored";
+        isSubagent = false;
+      } else if (rec.classification === "unattached_subagent") {
+        logClassification = "unattached_subagent";
+        isSubagent = true;
+      } else if (rec.classification === "subagent" || rec.isSubagent === true) {
+        logClassification = "subagent";
+        isSubagent = true;
+      } else if (rec.classification === "provisional_root" || rec.sourceVerified === false) {
+        logClassification = "provisional_root";
+        isSubagent = false;
+      } else if (rec.classification === "root" || rec.isSubagent === false || !("isSubagent" in rec)) {
+        logClassification = "root";
+        isSubagent = false;
+      }
+      if (typeof rec.isSubagent === "boolean") isSubagent = rec.isSubagent;
+      if (rec.parentThreadId) parentThreadId = rec.parentThreadId;
+      if (rec.rootParentThreadId) rootParentThreadId = rec.rootParentThreadId;
+      if (Number.isInteger(rec.depth)) depth = rec.depth;
+      if (rec.agentPath) agentPath = rec.agentPath;
+      if (rec.agentNickname) agentNickname = rec.agentNickname;
+      if (rec.agentRole) agentRole = rec.agentRole;
+      if (rec.subagentKind) subagentKind = rec.subagentKind;
+      if (rec.name) name = rec.name;
+      if (rec.cwd) cwd = cleanPathPrefix(rec.cwd);
+      if (rec.model) model = rec.model;
+      if ("effort" in rec) {
+        hasExplicitEffortMeta = true;
+        effort = rec.effort || null;
+      } else if (rec.model && prevModel && rec.model !== prevModel) {
+        effort = null;
+      }
+      if (rec.sandbox) sandbox = rec.sandbox;
+      if (rec.approvalPolicy) approvalPolicy = rec.approvalPolicy;
+      if (model) lastModelSub = formatModelSub(model, effort);
+      continue;
+    }
+    if (kind === "supervisor_prompt") {
+      hasSupervisorPrompt = true;
+      coreCount += 1;
+      if (!firstCoreText && rec.prompt) firstCoreText = String(rec.prompt);
+      if (rec.committed !== false) {
+        const prevModel = model;
+        const effModel = rec.model || model || null;
+        const modelChanged = Boolean(rec.model && prevModel && rec.model !== prevModel);
+        let effEffort;
+        if (rec.effort) effEffort = rec.effort;
+        else if (rec.effortExplicit === true) effEffort = null;
+        else if (hasExplicitEffortMeta && "effort" in rec) effEffort = null;
+        else if (modelChanged) effEffort = null;
+        else effEffort = effort;
+        if (effModel) model = effModel;
+        effort = effEffort || null;
+        if (rec.turnConfigApplied !== false && effModel) {
+          lastModelSub = formatModelSub(effModel, effort);
+        }
+      }
+      continue;
+    }
+    if (kind === "subagent_prompt") {
+      coreCount += 1;
+      if (!firstCoreText && rec.prompt) firstCoreText = String(rec.prompt);
+      if (rec.parentThreadId && !parentThreadId) parentThreadId = rec.parentThreadId;
+      continue;
+    }
+    if (
+      kind === "steer_sent" ||
+      kind === "supervisor_interrupt" ||
+      kind === "server_request_responded" ||
+      kind === "message_supervisor_call" ||
+      kind === "event:approval_request" ||
+      kind === "event:user_input_request"
+    ) {
+      coreCount += 1;
+      if (!firstCoreText && (rec.prompt || rec.message)) firstCoreText = String(rec.prompt || rec.message);
+      continue;
+    }
+    if (kind === "agentMessage_full") {
+      const txt = String(rec.text || "").trim();
+      if (!txt) continue;
+      if (rec.phase === "commentary") {
+        narrationCount += 1;
+      } else {
+        coreCount += 1;
+        if (rec.turnId) lastFinalTextByTurn.set(rec.turnId, true);
+        if (!firstCoreText) firstCoreText = txt;
+      }
+      continue;
+    }
+    if (kind === "plan_item") {
+      const txt = String(rec.text || "").trim();
+      if (txt) {
+        coreCount += 1;
+        if (rec.turnId) lastFinalTextByTurn.set(rec.turnId, true);
+        if (!firstCoreText) firstCoreText = txt;
+      }
+      continue;
+    }
+    if (kind === "event:plan_updated") {
+      const steps = Array.isArray(rec.data?.plan) ? rec.data.plan : [];
+      if (rec.data?.explanation || steps.length > 0) narrationCount += 1;
+      continue;
+    }
+    if (kind === "context_compaction" || kind === "review_mode") {
+      narrationCount += 1;
+      continue;
+    }
+    if (kind === "fileChange_detail") {
+      sawFileChangeDetail = true;
+      toolCount += 1;
+      continue;
+    }
+    if (kind === "event:file_changed") {
+      if (!sawFileChangeDetail && Array.isArray(rec.data?.files) && rec.data.files.length > 0) {
+        toolCount += 1;
+      }
+      continue;
+    }
+    if (kind === "commandExecution" || kind === "toolExecution") {
+      toolCount += 1;
+      continue;
+    }
+    if (kind === "event:turn_error" || kind === "event:daemon_error") {
+      status = "error";
+      coreCount += 1;
+      continue;
+    }
+    if (kind === "event:turn_completed") {
+      status = "idle";
+      if (rec.data?.status === "interrupted") {
+        coreCount += 1;
+      } else if (rec.data?.lastMessage && !lastFinalTextByTurn.has(rec.turnId)) {
+        coreCount += 1;
+        if (!firstCoreText) firstCoreText = String(rec.data.lastMessage);
+      }
+    }
+  }
+
+  const snippet = firstCoreText.replace(/\s+/g, " ").trim().slice(0, 28);
+  const summary = {
+    threadId,
+    filePath,
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    updatedAt: st.mtime.toISOString(),
+    contentHash,
+    hasThreadMeta,
+    hasSupervisorPrompt,
+    logClassification,
+    isSubagent,
+    parentThreadId,
+    rootParentThreadId,
+    depth,
+    agentPath,
+    agentNickname,
+    agentRole,
+    subagentKind,
+    name,
+    fallbackSnippet: snippet ? `${snippet}${firstCoreText.length > 28 ? "…" : ""}` : null,
+    cwd,
+    model,
+    effort,
+    sandbox,
+    approvalPolicy,
+    status,
+    lastModelSub: lastModelSub || formatModelSub(model, effort),
+    counts: { core: coreCount, narration: narrationCount, tool: toolCount },
+    visibleCount: coreCount,
+    displayCount: coreCount + narrationCount,
+    processCount: narrationCount + toolCount,
+  };
+
+  logIndexCache.set(filePath, { versionKey, summary });
+  return summary;
+}
+
+function pruneStaleLogIndexEntries(presentPaths) {
+  for (const fp of logIndexCache.keys()) {
+    if (!presentPaths.has(fp)) {
+      logIndexCache.delete(fp);
+    }
+  }
+}
+
+// ---------- Full Message Parser (invoked ONLY for the active selected thread) ----------
+export function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
+  const raw = fs.readFileSync(filePath, "utf8");
+  const contentHash = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 16);
   const lines = raw.split(/\r?\n/);
 
   const records = [];
@@ -362,7 +674,6 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
   };
 
   // Pass 1: build authoritative per-turn (model, effort) map before rendering messages
-  // so out-of-order notifications written before supervisor_prompt never inherit another turn's tag.
   const turnModelSub = new Map();
   let currentModel = meta.model;
   let currentEffort = null;
@@ -374,7 +685,7 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
     if (rec.kind === "thread_meta") {
       const prevModel = currentModel;
       if (rec.name) meta.name = rec.name;
-      if (rec.cwd) meta.cwd = rec.cwd;
+      if (rec.cwd) meta.cwd = cleanPathPrefix(rec.cwd);
       if (rec.model) {
         meta.model = rec.model;
         currentModel = rec.model;
@@ -394,8 +705,6 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
       }
     } else if (rec.kind === "supervisor_prompt") {
       hasPromptRecords = true;
-      // Rejected/missing-turnId requests are still shown as user messages in Pass 2,
-      // but must NEVER mutate effective thread/turn model or effort state.
       if (rec.committed === false) continue;
       const prevModel = currentModel;
       const effModel = rec.model || currentModel || meta.model || null;
@@ -429,13 +738,12 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
   const promptlessFallbackSub = hasPromptRecords ? null : formatModelSub(meta.model, meta.effort);
   const messages = [];
   let seq = 0;
-  let lastFinalTextByTurn = new Map();
-  let completedMessageItemIds = new Set();
-  let finalizedTurns = new Set();
+  const lastFinalTextByTurn = new Map();
+  const completedMessageItemIds = new Set();
+  const finalizedTurns = new Set();
   let lastErrorText = null;
   let sawFileChangeDetail = false;
 
-  // Never attribute unmapped/unknown turns in prompted logs to the latest turn's model/effort
   const resolveModelSub = (turnId) => {
     if (turnId && turnModelSub.has(turnId)) return turnModelSub.get(turnId);
     return promptlessFallbackSub;
@@ -454,6 +762,7 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
     if (
       rec.turnId &&
       (kind === "supervisor_prompt" ||
+        kind === "subagent_prompt" ||
         kind === "steer_sent" ||
         kind === "message_supervisor_call" ||
         kind === "event:approval_request" ||
@@ -480,6 +789,20 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
         side: "supervisor",
         badge: rec.mode === "plan" ? `${baseBadge} · Plan` : baseBadge,
         tone: "blue",
+        ts,
+        text: String(rec.prompt || ""),
+      });
+      continue;
+    }
+
+    if (kind === "subagent_prompt") {
+      messages.push({
+        id: ++seq,
+        side: "supervisor",
+        roleLabel: "父 Codex",
+        badge: "父会话派发",
+        tone: "blue",
+        sub: formatModelSub(rec.model || null, rec.effort || null),
         ts,
         text: String(rec.prompt || ""),
       });
@@ -546,7 +869,7 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
         else finalizedTurns.delete(rec.turnId);
       }
       if (rec.itemId && rec.itemId !== "_default") completedMessageItemIds.add(rec.itemId);
-      const msgObj = {
+      messages.push({
         id: ++seq,
         itemId: rec.itemId || null,
         side: "codex",
@@ -556,8 +879,7 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
         sub: resolveModelSub(rec.turnId),
         ts,
         text: txt,
-      };
-      messages.push(msgObj);
+      });
       continue;
     }
 
@@ -629,7 +951,7 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
     }
 
     if (kind === "event:file_changed") {
-      if (sawFileChangeDetail) continue; // Avoid duplicating fileChange_detail in new logs
+      if (sawFileChangeDetail) continue;
       const files = Array.isArray(rec.data?.files) ? rec.data.files : [];
       if (files.length > 0) {
         messages.push({
@@ -808,16 +1130,8 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
     }
   }
 
-  // Normalize tier default to "core" for any message without explicit tier
   for (const m of messages) {
     if (!m.tier) m.tier = "core";
-  }
-
-  // Fallback display name if no title recorded
-  if (!meta.name) {
-    const firstMsg = messages.find((m) => m.tier === "core" && m.text)?.text || "";
-    const snippet = firstMsg.replace(/\s+/g, " ").trim().slice(0, 28);
-    meta.name = snippet ? `${snippet}${firstMsg.length > 28 ? "…" : ""}` : `会话 ${threadId.slice(0, 8)}`;
   }
 
   const coreCount = messages.filter((m) => m.tier === "core").length;
@@ -825,10 +1139,12 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
   const toolCount = messages.filter((m) => m.tier === "tool").length;
 
   return {
+    contentHash,
     meta: {
       ...meta,
       lastModelSub: lastModelSub || formatModelSub(meta.model, meta.effort),
       visibleCount: coreCount,
+      displayCount: coreCount + narrationCount,
       processCount: narrationCount + toolCount,
       counts: { core: coreCount, narration: narrationCount, tool: toolCount },
     },
@@ -839,155 +1155,624 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
   };
 }
 
-function listLogFiles() {
-  if (!fs.existsSync(LOGS_DIR)) return [];
+function parseActiveMessagesCached(filePath, threadId, titleHint, dbFallback) {
+  const st = fs.statSync(filePath);
+  const cacheKey = `${st.mtimeMs}|${st.size}|${titleHint || ""}|${dbFallback?.cwd || ""}|${dbFallback?.model || ""}`;
+  let base = parsedLogCache.get(filePath);
+  if (!base || base.cacheKey !== cacheKey) {
+    base = {
+      cacheKey,
+      parsed: parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback),
+    };
+    parsedLogCache.set(filePath, base);
+    if (parsedLogCache.size > 40) {
+      const oldest = parsedLogCache.keys().next().value;
+      parsedLogCache.delete(oldest);
+    }
+  }
+  return base.parsed;
+}
+
+function listLogFiles(logsDir = getRuntimePaths().logsDir) {
+  if (!fs.existsSync(logsDir)) return [];
   const out = [];
-  for (const name of fs.readdirSync(LOGS_DIR)) {
+  for (const name of fs.readdirSync(logsDir)) {
     if (!name.endsWith(".jsonl")) continue;
-    const full = path.join(LOGS_DIR, name);
+    const full = path.join(logsDir, name);
     try {
       const st = fs.statSync(full);
       if (st.size === 0) continue;
-      out.push({ threadId: name.slice(0, -6), filePath: full, mtimeMs: st.mtimeMs, size: st.size });
+      out.push({ threadId: name.slice(0, -6), filePath: full, st, mtimeMs: st.mtimeMs, size: st.size });
     } catch {}
   }
-  out.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  out.sort((a, b) => b.mtimeMs - a.mtimeMs || a.threadId.localeCompare(b.threadId));
   return out;
 }
 
-// ---------- Sidecar HTTP Server ----------
-const app = new SidecarApp();
-
-app.page("/", () =>
-  new Response(fs.readFileSync(path.join(__dirname, "index.html"), "utf8"), {
-    contentType: "text/html; charset=utf-8",
-    headers: NO_STORE,
-  })
-);
-
-for (const [route, [file, contentType]] of Object.entries(STATIC)) {
-  app.api(
-    route,
-    () =>
-      new Response(fs.readFileSync(path.join(__dirname, file), "utf8"), {
-        contentType,
-        headers: NO_STORE,
-      }),
-    "GET"
-  );
+export function resetCachesForTest() {
+  logIndexCache.clear();
+  parsedLogCache.clear();
+  liveFirstSeenCache.clear();
+  dbTrustedMap = new Map();
+  dbMissingMap = new Map();
+  dbBackoffUntil = 0;
+  dbBackoffMs = 1500;
+  dbLastPath = "";
+  dbColumnsCache = { path: "", mtimeMs: -1, cols: null };
+  indexCache = { path: "", mtimeMs: 0, size: 0, titles: new Map() };
 }
 
-// Use POST so SidecarApp's X-Sidecar-Token validation is strictly enforced on session data
-app.api(
-  "/api/state",
-  async (data) => {
-    const requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
-    const liveStatus = await fetchLiveDaemonStatus();
-    const liveMap = new Map();
-    if (liveStatus && Array.isArray(liveStatus.threads)) {
-      const pendingByThread = new Map();
-      for (const r of liveStatus.pendingRequests || []) {
-        pendingByThread.set(r.threadId, (pendingByThread.get(r.threadId) || 0) + 1);
-      }
-      for (const t of liveStatus.threads) {
-        liveMap.set(t.threadId, { ...t, pendingRequestsCount: pendingByThread.get(t.threadId) || 0 });
-      }
+/**
+ * Core read-only state builder:
+ * 1. Merge ALL log indexes + live daemon threads;
+ * 2. Classify roots vs thread_spawn subagents vs internal_ignored using daemon meta, thread_meta, and SQLite;
+ * 3. Resolve parent chains with cycle protection, select top 40 roots (always retaining requested valid root), attach descendants;
+ * 4. Full-parse messages ONLY for the active selected thread; share identical merged meta between sessions[] and active.meta.
+ */
+export async function buildPanelState(data = {}, opts = {}) {
+  const paths = getRuntimePaths();
+  const requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
+  const liveStatus = "liveStatusOverride" in opts ? opts.liveStatusOverride : await fetchLiveDaemonStatus(paths.stateFile);
+
+  const liveMap = new Map();
+  if (liveStatus && Array.isArray(liveStatus.threads)) {
+    const pendingByThread = new Map();
+    for (const r of liveStatus.pendingRequests || []) {
+      pendingByThread.set(r.threadId, (pendingByThread.get(r.threadId) || 0) + 1);
+    }
+    for (const t of liveStatus.threads) {
+      liveMap.set(t.threadId, { ...t, pendingRequestsCount: pendingByThread.get(t.threadId) || 0 });
+    }
+  }
+
+  const titleMap = getSessionTitleMap(paths.sessionIndex);
+  const logFiles = listLogFiles(paths.logsDir);
+  const presentPaths = new Set(logFiles.map((f) => f.filePath));
+  pruneStaleLogIndexEntries(presentPaths);
+  const logById = new Map();
+  const lightById = new Map();
+
+  for (const f of logFiles) {
+    try {
+      const light = scanLogLightCached(f.filePath, f.st, f.threadId);
+      logById.set(f.threadId, f);
+      lightById.set(f.threadId, light);
+    } catch {
+      // Isolate per-file deletion/rotation/parse error
+    }
+  }
+
+  const allIds = Array.from(new Set([...lightById.keys(), ...liveMap.keys()]));
+  const dbQueryOpts = {
+    dbPath: paths.stateDb,
+    ...(Number.isFinite(opts.nowMs) ? { nowMs: opts.nowMs } : {}),
+    ...(Number.isFinite(opts.dbCacheTtlMs) ? { cacheTtlMs: opts.dbCacheTtlMs } : {}),
+  };
+  const dbRes = getCodexDbMetaMap(allIds, dbQueryOpts);
+  const dbMetaMap = dbRes.map;
+
+  // Step 1: Build unified candidate metadata for every known thread
+  const candidates = new Map();
+  const rejectedAncestors = new Set();
+  for (const tid of allIds) {
+    const light = lightById.get(tid) || null;
+    const live = liveMap.get(tid) || null;
+    const dbRow = dbMetaMap.get(tid) || null;
+    const dbSrc = dbRow?.sourceInfo || { kind: "unknown" };
+
+    // Determine classification (honor latest log classification & revocation; require verified root evidence for descendant attachment)
+    let classification = "holdback"; // "root" | "subagent" | "ignored" | "holdback"
+    let rootVerified = false;
+    const hasVerifiedRootEvidence = Boolean(
+      (live && live.isSubagent !== true && live.sourceVerified !== false) ||
+      light?.logClassification === "root" ||
+      (light?.hasThreadMeta && !light?.logClassification && light.isSubagent !== true) ||
+      (light?.hasSupervisorPrompt &&
+        light?.logClassification !== "ignored" &&
+        light?.logClassification !== "unattached_subagent" &&
+        light?.logClassification !== "provisional_root") ||
+      dbSrc.kind === "top_level"
+    );
+    const isLiveProvisionalRoot = Boolean(live && live.isSubagent !== true && live.sourceVerified === false);
+
+    if (live?.isSubagent === true) {
+      classification = "subagent";
+    } else if (light?.logClassification === "ignored") {
+      classification = "ignored";
+    } else if (
+      light?.logClassification === "subagent" ||
+      light?.logClassification === "unattached_subagent" ||
+      light?.isSubagent === true
+    ) {
+      classification = "subagent";
+    } else if (dbSrc.kind === "internal_ignored") {
+      classification = "ignored";
+    } else if (dbSrc.kind === "subagent_spawn") {
+      classification = "subagent";
+    } else if (isLiveProvisionalRoot) {
+      // R7 P1: Live daemon's explicit sourceVerified: false is authoritative over stale SQLite/log evidence;
+      // preserve as standalone observation row, but do NOT attach descendants until verified!
+      classification = "root";
+      rootVerified = false;
+    } else if (hasVerifiedRootEvidence) {
+      classification = "root";
+      rootVerified = true;
+    } else {
+      // No positive root evidence (e.g., DB locked, missing `source` column, provisional offline log, or unverified raw log) -> hold back
+      classification = "holdback";
     }
 
-    const titleMap = getSessionTitleMap();
-    const logFiles = listLogFiles().slice(0, 40);
-    const dbMetaMap = getCodexDbMetaMap(logFiles.map((f) => f.threadId));
-
-    const seen = new Set();
-    const parsedById = new Map();
-    const sessions = [];
-    for (const f of logFiles) {
-      seen.add(f.threadId);
-      try {
-        const parsed = parseThreadLogCached(f.filePath, f.threadId, titleMap, liveMap, dbMetaMap);
-        parsedById.set(f.threadId, parsed);
-        sessions.push(parsed.meta);
-      } catch {
-        // Isolate per-file deletion/rotation or parse error so one bad file never breaks the panel
-      }
-    }
-    for (const [tid, live] of liveMap.entries()) {
-      if (seen.has(tid)) continue;
-      const liveEffort = "effort" in live ? (live.effort || null) : null;
-      sessions.unshift({
-        threadId: tid,
-        name: live.name || titleMap.get(tid) || `会话 ${tid.slice(0, 8)}`,
-        cwd: cleanWinPath(live.cwd),
-        model: live.model,
-        effort: liveEffort,
-        lastModelSub: resolveLiveModelSub(live, live.model || null, liveEffort),
-        sandbox: live.sandbox,
-        status: live.status || "running",
-        updatedAt: new Date().toISOString(),
-        mtimeMs: Date.now(),
-        size: 0,
-        visibleCount: 0,
-        processCount: 0,
-        pendingRequestsCount: live.pendingRequestsCount || 0,
-        isLive: true,
-      });
+    if (classification === "ignored" || classification === "holdback") {
+      rejectedAncestors.add(tid);
+      continue;
     }
 
-    // Sort active/waiting live threads first, then most recently updated
-    sessions.sort((a, b) => {
-      const aActive = a.status === "running" || a.status === "waiting_input" ? 1 : 0;
-      const bActive = b.status === "running" || b.status === "waiting_input" ? 1 : 0;
-      if (aActive !== bActive) return bActive - aActive;
-      return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+    const isSubagent = classification === "subagent";
+    const parentThreadId = isSubagent
+      ? (live?.parentThreadId || light?.parentThreadId || dbSrc.parentThreadId || null)
+      : null;
+    const agentPath = live?.agentPath || light?.agentPath || dbSrc.agentPath || null;
+    const agentNickname = live?.agentNickname || light?.agentNickname || dbRow?.agentNickname || dbSrc.agentNickname || null;
+    const agentRole = live?.agentRole || light?.agentRole || dbRow?.agentRole || dbSrc.agentRole || null;
+    const subagentKind = isSubagent ? (live?.subagentKind || light?.subagentKind || dbSrc.subagentKind || "thread_spawn") : null;
+    const depth = isSubagent ? (live?.depth ?? light?.depth ?? dbSrc.depth ?? 1) : 0;
+
+    const baseCwd = cleanPathPrefix(live?.cwd || light?.cwd || dbRow?.cwd || null);
+    const prevModel = light?.model || dbRow?.model || null;
+    const liveModel = live?.model || prevModel || null;
+    const modelChanged = Boolean(live?.model && prevModel && live.model !== prevModel);
+    let effEffort;
+    if (live && "effort" in live) {
+      effEffort = live.effort || null;
+    } else if (modelChanged) {
+      effEffort = null;
+    } else {
+      effEffort = light?.effort || null;
+    }
+    const lastModelSub = live
+      ? resolveLiveModelSub(live, liveModel, effEffort)
+      : (light?.lastModelSub || formatModelSub(liveModel, effEffort));
+
+    const liveTs = live ? getStableLiveTimestamp(tid, live) : null;
+    const mtimeMs = Math.max(light?.mtimeMs || 0, liveTs?.ms || 0);
+    const updatedAt = mtimeMs > 0 ? new Date(mtimeMs).toISOString() : (liveTs?.iso || light?.updatedAt || null);
+
+    let name;
+    let shortName;
+    if (isSubagent) {
+      const labels = formatSubagentLabels({ agentPath, agentNickname, agentRole, subagentKind, threadId: tid });
+      shortName = labels.shortName;
+      name = labels.fullName;
+    } else {
+      name =
+        live?.name ||
+        light?.name ||
+        titleMap.get(tid) ||
+        light?.fallbackSnippet ||
+        `会话 ${tid.slice(0, 8)}`;
+      shortName = name;
+    }
+
+    const counts = light?.counts || { core: 0, narration: 0, tool: 0 };
+    const status = live?.status || light?.status || "idle";
+    const proj = normalizeProjectInfo(baseCwd);
+
+    candidates.set(tid, {
+      threadId: tid,
+      isSubagent,
+      rootVerified: !isSubagent && rootVerified,
+      ...(isSubagent ? {} : rootVerified ? {} : { sourceVerified: false }),
+      parentThreadId,
+      rootParentThreadId: isSubagent ? (live?.rootParentThreadId || light?.rootParentThreadId || null) : null,
+      depth,
+      agentPath,
+      agentNickname,
+      agentRole,
+      subagentKind,
+      name,
+      shortName,
+      cwd: proj.cwd,
+      projectKey: proj.projectKey,
+      projectName: proj.projectName,
+      model: liveModel,
+      effort: effEffort,
+      lastModelSub,
+      sandbox: live?.sandbox || light?.sandbox || null,
+      approvalPolicy: light?.approvalPolicy || null,
+      status,
+      updatedAt,
+      mtimeMs,
+      size: light?.size || 0,
+      contentHash: light?.contentHash || "live-only",
+      visibleCount: counts.core,
+      displayCount: counts.core + counts.narration,
+      processCount: counts.narration + counts.tool,
+      counts,
+      isLive: Boolean(live),
+      pendingRequestsCount: live?.pendingRequestsCount || 0,
+      subagentCount: 0,
+      activeSubagentCount: 0,
+      parentName: null,
     });
+  }
 
-    const activeId =
-      requestedThread && sessions.some((s) => s.threadId === requestedThread)
-        ? requestedThread
-        : sessions[0]?.threadId || null;
+  // Step 1b (R9 P1 + R10 P1): Bounded fail-closed lookup of referenced ancestor IDs absent from local logs/live state.
+  // Never add SQLite-only rows as display candidates; allow recorded rootParentThreadId fallback ONLY when
+  // an ancestor is affirmatively confirmed absent (never when unclassified/source=NULL, budget-skipped, or DB-locked).
+  const sqliteOnlyParentMap = new Map();
+  const confirmedAbsentAncestors = new Set();
+  {
+    const inspected = new Set([...candidates.keys(), ...rejectedAncestors]);
+    let frontier = new Set();
+    for (const c of candidates.values()) {
+      if (c.isSubagent && c.parentThreadId && !inspected.has(c.parentThreadId)) {
+        frontier.add(c.parentThreadId);
+      }
+    }
+    const maxAncestorLookups =
+      Number.isInteger(opts.maxAncestorLookups) && opts.maxAncestorLookups >= 0 ? opts.maxAncestorLookups : 256;
+    let totalLookedUp = 0;
+    for (let hop = 0; hop < MAX_SUBAGENT_DEPTH && frontier.size > 0 && totalLookedUp < maxAncestorLookups; hop += 1) {
+      const batch = Array.from(frontier).slice(0, maxAncestorLookups - totalLookedUp);
+      totalLookedUp += batch.length;
+      for (const id of batch) inspected.add(id);
+      const ancDbRes = getCodexDbMetaMap(batch, dbQueryOpts);
+      const nextFrontier = new Set();
+      for (const aid of batch) {
+        const row = ancDbRes.map.get(aid);
+        if (row) {
+          const src = row.sourceInfo || { kind: "unknown" };
+          if (src.kind === "subagent_spawn" && src.parentThreadId) {
+            sqliteOnlyParentMap.set(aid, src.parentThreadId);
+            if (!inspected.has(src.parentThreadId)) {
+              nextFrontier.add(src.parentThreadId);
+            }
+          } else {
+            // Covers internal_ignored, distinct top_level root, source=NULL/unknown, or parentless subagent -> block fallback
+            rejectedAncestors.add(aid);
+          }
+        } else if ((ancDbRes.dbAvailable && ancDbRes.missingSet?.has(aid)) || ancDbRes.dbNotFound) {
+          confirmedAbsentAncestors.add(aid);
+        }
+        // If DB was locked/failed or batch aborted, leave aid out of confirmedAbsentAncestors (fail-closed)
+      }
+      frontier = nextFrontier;
+    }
+  }
 
-    let active = null;
-    if (activeId) {
-      if (parsedById.has(activeId)) {
-        active = parsedById.get(activeId);
+  // Step 2: Resolve descendant -> root parent chain with cycle protection; hide orphans
+  const rootsMap = new Map();
+  const descendantsByRoot = new Map();
+  for (const [tid, c] of candidates.entries()) {
+    if (!c.isSubagent) {
+      rootsMap.set(tid, c);
+      descendantsByRoot.set(tid, []);
+    }
+  }
+
+  for (const [tid, c] of candidates.entries()) {
+    if (!c.isSubagent) continue;
+    const visited = new Set([tid]);
+    let curr = c.parentThreadId;
+    let resolvedRootId = null;
+    let chainInvalid = false;
+    let stoppedAtConfirmedAbsent = false;
+    let hops = 0;
+    while (curr) {
+      if (hops >= MAX_SUBAGENT_DEPTH) {
+        chainInvalid = true;
+        resolvedRootId = null;
+        break;
+      }
+      if (visited.has(curr)) {
+        chainInvalid = true;
+        resolvedRootId = null; // cycle
+        break;
+      }
+      visited.add(curr);
+      if (rejectedAncestors.has(curr)) {
+        // R8 P1: Ancestor exists and was rejected (ignored, holdback, or unclassified SQLite row) -> block stale rootParentThreadId fallback!
+        chainInvalid = true;
+        resolvedRootId = null;
+        break;
+      }
+      const node = candidates.get(curr);
+      if (!node) {
+        const sqlParent = sqliteOnlyParentMap.get(curr);
+        if (sqlParent) {
+          curr = sqlParent;
+          hops += 1;
+          continue;
+        }
+        stoppedAtConfirmedAbsent = confirmedAbsentAncestors.has(curr);
+        break;
+      }
+      if (!node.isSubagent) {
+        // R6 P1 #2 + R7 P1: Require verified root evidence; stopping at an unverified provisional root blocks stale rootParentThreadId fallback!
+        if (node.rootVerified) {
+          resolvedRootId = node.threadId;
+        } else {
+          chainInvalid = true;
+        }
+        break;
+      }
+      curr = node.parentThreadId;
+      hops += 1;
+    }
+    // Only fall back to recorded rootParentThreadId when direct parent record was affirmatively CONFIRMED absent,
+    // NEVER when chain was cyclic, exceeded max depth, hit an unresolved/budget-skipped/locked/unclassified ancestor, or points to an unverified provisional root.
+    if (
+      !resolvedRootId &&
+      !chainInvalid &&
+      stoppedAtConfirmedAbsent &&
+      c.rootParentThreadId &&
+      rootsMap.get(c.rootParentThreadId)?.rootVerified
+    ) {
+      resolvedRootId = c.rootParentThreadId;
+    }
+    if (!resolvedRootId || !rootsMap.get(resolvedRootId)?.rootVerified) {
+      // Historical orphan subagent or child of unverified provisional root -> hide from tree (never delete disk file)
+      continue;
+    }
+    const rootNode = rootsMap.get(resolvedRootId);
+    c.rootParentThreadId = resolvedRootId;
+    c.parentName = rootNode.name;
+    // Descendants inherit root's project grouping while preserving their own cwd for details
+    c.projectKey = rootNode.projectKey;
+    c.projectName = rootNode.projectName;
+    descendantsByRoot.get(resolvedRootId).push(c);
+  }
+
+  const isStatusActive = (s) => s === "running" || s === "waiting_input";
+
+  // Compute per-root rollups & group sort keys
+  const rootEntries = [];
+  for (const [rootId, root] of rootsMap.entries()) {
+    const subs = descendantsByRoot.get(rootId) || [];
+    subs.sort((a, b) => {
+      const aAct = isStatusActive(a.status) ? 1 : 0;
+      const bAct = isStatusActive(b.status) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      if ((b.mtimeMs || 0) !== (a.mtimeMs || 0)) return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+      return a.threadId.localeCompare(b.threadId);
+    });
+    const activeSubs = subs.filter((s) => isStatusActive(s.status)).length;
+    root.subagentCount = subs.length;
+    root.activeSubagentCount = activeSubs;
+    const groupActive = isStatusActive(root.status) || activeSubs > 0;
+    const latestGroupMtime = Math.max(root.mtimeMs || 0, ...subs.map((s) => s.mtimeMs || 0));
+    rootEntries.push({ root, subs, groupActive, latestGroupMtime });
+  }
+
+  rootEntries.sort((a, b) => {
+    const aAct = a.groupActive ? 1 : 0;
+    const bAct = b.groupActive ? 1 : 0;
+    if (aAct !== bAct) return bAct - aAct;
+    if (b.latestGroupMtime !== a.latestGroupMtime) return b.latestGroupMtime - a.latestGroupMtime;
+    return a.root.threadId.localeCompare(b.root.threadId);
+  });
+
+  // Step 3: Select up to 40 roots, always preserving explicitly requested valid root (or parent root of requested subagent)
+  let requestedRootId = null;
+  if (requestedThread) {
+    if (rootsMap.has(requestedThread)) {
+      requestedRootId = requestedThread;
+    } else {
+      const reqNode = candidates.get(requestedThread);
+      if (reqNode?.isSubagent && reqNode.rootParentThreadId && rootsMap.has(reqNode.rootParentThreadId)) {
+        requestedRootId = reqNode.rootParentThreadId;
+      }
+    }
+  }
+
+  let selectedRoots = rootEntries.slice(0, MAX_ROOT_SESSIONS);
+  if (requestedRootId && !selectedRoots.some((e) => e.root.threadId === requestedRootId)) {
+    const foundEntry = rootEntries.find((e) => e.root.threadId === requestedRootId);
+    if (foundEntry) {
+      if (selectedRoots.length >= MAX_ROOT_SESSIONS) {
+        selectedRoots = [...selectedRoots.slice(0, MAX_ROOT_SESSIONS - 1), foundEntry];
       } else {
-        const sMeta = sessions.find((s) => s.threadId === activeId);
-        active = {
-          meta: sMeta,
-          inFlightDraft: liveMap.get(activeId)?.inFlightDraft || "",
-          messages: [],
-        };
+        selectedRoots = [...selectedRoots, foundEntry];
+      }
+    }
+  }
+
+  const sessions = [];
+  const emittedById = new Map();
+  for (const { root, subs } of selectedRoots) {
+    sessions.push(root);
+    emittedById.set(root.threadId, root);
+    for (const sub of subs) {
+      sessions.push(sub);
+      emittedById.set(sub.threadId, sub);
+    }
+  }
+
+  // Step 4: Choose activeThreadId (never auto-hijack focus to a subagent unless explicitly requested!)
+  let activeId = null;
+  if (requestedThread && emittedById.has(requestedThread)) {
+    activeId = requestedThread;
+  } else {
+    const topRoots = selectedRoots.map((e) => e.root);
+    topRoots.sort((a, b) => {
+      const aAct = isStatusActive(a.status) ? 1 : 0;
+      const bAct = isStatusActive(b.status) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      if ((b.mtimeMs || 0) !== (a.mtimeMs || 0)) return (b.mtimeMs || 0) - (a.mtimeMs || 0);
+      return a.threadId.localeCompare(b.threadId);
+    });
+    activeId = topRoots[0]?.threadId || null;
+  }
+
+  // Step 5: Full-parse messages ONLY for activeId; share the exact merged meta object
+  let active = null;
+  let activeContentHash = "";
+  if (activeId) {
+    const mergedMeta = emittedById.get(activeId);
+    const live = liveMap.get(activeId) || null;
+    const logFile = logById.get(activeId) || null;
+    const dbRow = dbMetaMap.get(activeId) || null;
+
+    let parsed = null;
+    if (logFile) {
+      try {
+        parsed = parseActiveMessagesCached(logFile.filePath, activeId, titleMap.get(activeId) || null, dbRow);
+      } catch {
+        parsed = null;
       }
     }
 
-    const sessionSig = sessions
-      .map((s) => `${s.threadId}:${s.status}:${s.size}:${s.name}:${s.cwd || ""}:${s.model || ""}:${s.effort || ""}:${s.lastModelSub || ""}:${s.sandbox || ""}:${s.visibleCount}`)
-      .join(",");
-    const draftSig = active?.inFlightDraft || "";
-    const etag = [
-      Boolean(liveStatus),
-      sessionSig,
-      activeId || "",
-      active?.meta?.status || "",
-      active?.meta?.activeTurnFinalized ? 1 : 0,
-      active?.meta?.lastModelSub || "",
-      active?.meta?.pendingRequestsCount || 0,
-      draftSig,
-    ].join("|");
+    let inFlightDraft = live?.inFlightDraft || "";
+    let inFlightDraftItemIds = Array.isArray(live?.inFlightDraftItemIds)
+      ? live.inFlightDraftItemIds.filter((id) => typeof id === "string" && id.length > 0)
+      : [];
 
-    if (data.etag && data.etag === etag) {
-      return { unchanged: true, etag };
+    if (inFlightDraft && inFlightDraftItemIds.length > 0 && parsed) {
+      const allCompleted = inFlightDraftItemIds.every((id) => parsed.completedMessageItemIds?.has(id));
+      if (allCompleted) {
+        inFlightDraft = "";
+        inFlightDraftItemIds = [];
+      }
     }
 
-    return {
-      etag,
-      daemonOnline: Boolean(liveStatus),
-      sessions,
-      activeThreadId: activeId,
-      active,
-    };
-  },
-  "POST"
-);
+    const activeItemsCount = Number(live?.activeItemsTotal || 0);
+    const activeItemsArr = Array.isArray(live?.activeItems) ? live.activeItems : [];
+    const hasNonMessageActiveItem =
+      activeItemsCount > activeItemsArr.length ||
+      activeItemsArr.some((it) => it && it.type !== "agentMessage");
 
-app.run();
+    mergedMeta.activeTurnFinalized = Boolean(
+      live?.activeTurnId &&
+      !hasNonMessageActiveItem &&
+      parsed?.finalizedTurns?.has(live.activeTurnId)
+    );
+
+    if (parsed) {
+      // Keep counts in exact lockstep with full parsed result
+      mergedMeta.counts = parsed.meta.counts;
+      mergedMeta.visibleCount = parsed.meta.visibleCount;
+      mergedMeta.displayCount = parsed.meta.displayCount;
+      mergedMeta.processCount = parsed.meta.processCount;
+      // Render-accurate digest covering actual message fields + identity/model attribution that affect bubble rendering
+      const renderedSig = JSON.stringify([
+        mergedMeta.isSubagent ? 1 : 0,
+        mergedMeta.agentNickname || "",
+        parsed.messages.map((m) => [
+          m.id,
+          m.side || "",
+          m.roleLabel || "",
+          m.tier || "",
+          m.badge || "",
+          m.tone || "",
+          m.sub || "",
+          m.ts || "",
+          m.text || "",
+          m.detail || "",
+        ]),
+      ]);
+      activeContentHash = crypto.createHash("sha256").update(renderedSig).digest("hex").slice(0, 16);
+    } else {
+      activeContentHash = "live-empty";
+    }
+
+    active = {
+      meta: mergedMeta,
+      contentVersion: `${activeContentHash}:${parsed ? parsed.messages.length : 0}`,
+      inFlightDraft,
+      inFlightDraftItemIds,
+      lastErrorText: parsed?.lastErrorText || null,
+      messages: parsed?.messages || [],
+    };
+  }
+
+  // Step 6: Structured ETag covering tree identity/metadata, active message content, AND full draft text + draft itemIds
+  const treeSigRaw = JSON.stringify(
+    sessions.map((s) => [
+      s.threadId,
+      s.isSubagent ? 1 : 0,
+      s.sourceVerified === false ? 0 : 1,
+      s.parentThreadId || "",
+      s.rootParentThreadId || "",
+      s.projectKey || "",
+      s.projectName || "",
+      s.name || "",
+      s.shortName || "",
+      s.agentPath || "",
+      s.agentNickname || "",
+      s.status || "",
+      s.updatedAt || "",
+      s.size || 0,
+      s.contentHash || "",
+      s.cwd || "",
+      s.model || "",
+      s.effort || "",
+      s.lastModelSub || "",
+      s.sandbox || "",
+      s.visibleCount || 0,
+      s.displayCount || 0,
+      s.subagentCount || 0,
+      s.activeSubagentCount || 0,
+    ])
+  );
+  const treeDigest = crypto.createHash("sha256").update(treeSigRaw).digest("hex").slice(0, 20);
+  const draftSig = active?.inFlightDraft || "";
+  const draftIdsSig = (active?.inFlightDraftItemIds || []).join(",");
+  const etag = [
+    Boolean(liveStatus) ? "1" : "0",
+    treeDigest,
+    activeId || "",
+    active?.contentVersion || "",
+    active?.meta?.status || "",
+    active?.meta?.activeTurnFinalized ? 1 : 0,
+    active?.meta?.lastModelSub || "",
+    active?.meta?.pendingRequestsCount || 0,
+    draftIdsSig,
+    draftSig,
+  ].join("|");
+
+  if (data.etag && data.etag === etag) {
+    return { unchanged: true, etag };
+  }
+
+  return {
+    etag,
+    daemonOnline: Boolean(liveStatus),
+    sessions,
+    activeThreadId: activeId,
+    active,
+  };
+}
+
+// ---------- Sidecar HTTP Server ----------
+if (!process.env.CODEX_PANEL_NO_RUN) {
+  const fallbackSdk = pathToFileURL(
+    path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "index.mjs")
+  ).href;
+  const { SidecarApp, Response } = await import("sidecar_sdk").catch(() => import(fallbackSdk));
+
+  const app = new SidecarApp();
+
+  app.page("/", () =>
+    new Response(fs.readFileSync(path.join(__dirname, "index.html"), "utf8"), {
+      contentType: "text/html; charset=utf-8",
+      headers: NO_STORE,
+    })
+  );
+
+  for (const [route, [file, contentType]] of Object.entries(STATIC)) {
+    app.api(
+      route,
+      () =>
+        new Response(fs.readFileSync(path.join(__dirname, file), "utf8"), {
+          contentType,
+          headers: NO_STORE,
+        }),
+      "GET"
+    );
+  }
+
+  // Use POST so SidecarApp's X-Sidecar-Token validation is strictly enforced on session data
+  app.api("/api/state", async (data) => buildPanelState(data || {}), "POST");
+
+  app.run();
+}

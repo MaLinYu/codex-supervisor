@@ -2,6 +2,27 @@
 
 All notable changes to **Codex Supervisor** are documented in this file.
 
+## [1.4.2] - 2026-11-28
+
+### Added
+- **Right-Side Slide-Out 3-Level Session Tree Drawer (`sidecars/codex_panel/*`)**:
+  - Replaces the top session dropdown with a minimalist right-side slide-out drawer organizing supervised threads into a clean 3-level hierarchy: **Project → Main Session → Subagent**.
+  - Displays live running indicators, expandable/collapsible project folders and subagent branches (strictly honoring explicit user collapse even for the currently viewed session), dedicated subagent visual badges and inline `运行中` status pills, instant keyword filtering across projects/sessions/subagents, and full keyboard navigation (`Arrow` / `Home` / `End` / `Escape`).
+  - Uses `overflow: clip` on outer shells and vertical-only tree scroll adjustment (no `scrollIntoView()` horizontal shift) so opening the drawer never jolts the underlying chat column.
+- **Live & Historical Codex Subagent Tracking + Strict Admission Isolation (`skills/codex-supervisor/scripts/session-source.mjs`, `bridge-daemon.mjs`, `sidecars/codex_panel/main.mjs`)**:
+  - Added shared `session-source.mjs` (`parseSessionSource`) supporting both `codex app-server` camelCase `source` payloads and `~/.codex/state_5.sqlite` JSON source records, distinguishing top-level roots, `thread_spawn` subagents, and internal/MCP threads.
+  - Admits real-time Codex subagents spawned by supervised root sessions via `codex app-server 0.169.1` `subAgentActivity(kind: "started")`, `collabAgentToolCall(spawnAgent)`, and `thread/started`, replaying buffered early events and writing dedicated per-subagent `.jsonl` logs so clicking any subagent displays its full timeline live or offline.
+  - Strictly isolates subagents from supervisor routing: subagent events never leak into `Hook`/`Inbox`/`wait` wakeups (`ownerConversationId: null`), and direct control endpoints (`/send`, `/steer`, `/interrupt`, `/fork`, `/respond`) reject known subagents, ignored threads, and unverified provisional roots with HTTP `409`.
+  - Enforces observation-only isolation on provisional roots (`sourceVerified === false`) until positive root evidence arrives, backed by monotonic `routingGen` fencing, cold-eviction anti-replay guards, and terminal stdout write guards.
+  - Hydrates sidecar session metadata from `~/.codex/state_5.sqlite` (read-only) with dynamic `PRAGMA table_info` column fallback, SQLite lock backoff, 40-root sliding window with full descendant expansion, fail-closed cycle/orphan protection, and bounded log caching.
+- **Portable 12-Group Session Tree & Subagent Verification Suite (`tests/verify-session-tree.mjs`)**:
+  - Covers `parseSessionSource`, early-event buffering, `subAgentActivity(kind: "started")` live admission, grandchild unlocking, cycle/internal dropping, HTTP `409` control/fork guards, cold-eviction anti-replay, provisional root isolation, sidecar SQLite schema fallback & lock backoff, and drawer UI/a11y regressions.
+
+### Upgrade Notes
+- Finish active tasks and run `codex-ctl.mjs stop`, then restart **Antigravity** once so the v1.4.2 bridge daemon (`subAgentActivity` live subagent admission) and Sidecar Session Tree drawer take effect.
+
+---
+
 ## [1.4.1] - 2026-11-27
 
 ### Added

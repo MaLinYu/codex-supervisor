@@ -18,7 +18,8 @@
 ### 核心特性
 
 - **原生侧边栏实时对话面板（Sidecar UI）**
-  - 左 Codex / 右 Antigravity 双边气泡流，实时同步派单、插队、主动汇报、审批问答、执行出错与最终回复；
+  - 左 Codex / 右 Antigravity 双边气泡流，实时同步派单、插队、主动汇报、审批问答、执行出错与最终回复，支持长气泡折叠与丝滑增量更新；
+  - 内置**右侧滑出三级会话树抽屉（`项目 → 主会话 → 子代理`）**：按项目分组管理所有监管会话，实时挂载并展示 Codex 派生的只读/执行子代理（支持点击直接查看子代理完整对话与工具轨迹，且严格隔离子代理事件，绝不污染监工 `wait` / `Hook` / `inbox` 通知）；支持关键字筛选、手动折叠记忆与完整键盘导航；
   - 支持 **三档详略切换**（`简洁` 仅核心对话 / `默认` 含过程说明、计划与系统状态 / `详细` 展开全部读取文件、搜索代码、列出目录、执行命令、修改文件、查看图片、网页搜索、MCP 工具、协作子代理等工具调用与可折叠输出）；
   - 顶部显示工作区目录、模型名与沙箱标签，每条 Codex 气泡自动标注当前回合的模型名与思考深度（`model · effort`）；
   - 自动跟随 Antigravity 宿主亮/暗色主题，采用 ETag 增量轮询与磁盘缓存，查看面板 **零 LLM Token 消耗**。
@@ -66,14 +67,14 @@ agy plugin install https://github.com/cxgit12138/codex-supervisor
 **Windows（PowerShell）：**
 
 ```powershell
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.1）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.2）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$env:USERPROFILE\.gemini\config\plugins\codex-supervisor"
 ```
 
 **macOS / Linux：**
 
 ```bash
-# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.1）
+# 安装最新主分支（如需锁定稳定 Release 版本，追加 --branch v1.4.2）
 git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/config/plugins/codex-supervisor"
 ```
 
@@ -81,7 +82,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 #### 升级插件
 
-- **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.4.1`）；
+- **通过 `git clone` 安装**：在插件目录执行 `git pull`（或 `git fetch --tags && git checkout v1.4.2`）；
 - **通过 CLI 安装**：重新运行安装命令或拉取最新 Release；
 - 升级完成后，若已有旧版桥接进程在运行，待当前任务结束执行一次 `codex-ctl.mjs stop`，然后**重启一次 Antigravity 客户端**（使新版 Sidecar 面板与 `hooks.json` 生效）。
 
@@ -120,18 +121,21 @@ codex-supervisor/
 │   └── demo.gif                        # 实时监工与双边对话演示动图
 ├── sidecars/codex_panel/               # 原生右侧边栏面板（Sidecar UI）
 │   ├── sidecar.json                    # Aux Pane 入口配置
-│   ├── main.mjs                        # 只读本地后端（解析日志 + 叠加实时状态 + ETag）
-│   ├── index.html                      # 面板结构
+│   ├── main.mjs                        # 只读本地后端（解析日志 + SQLite 子代理元数据 + 实时状态 + ETag）
+│   ├── index.html                      # 面板与右侧会话树抽屉结构
 │   ├── styles.css                      # 跟随宿主亮/暗主题样式
-│   └── app.js                          # 三档过滤与实时气泡渲染
+│   └── app.js                          # 三级会话树抽屉、三档过滤与实时气泡渲染
 ├── skills/codex-supervisor/            # 渐进式披露 Skill（低上下文开销）
 │   ├── SKILL.md                        # Antigravity 监工操作协议
 │   └── scripts/
-│       ├── bridge-daemon.mjs           # 本地 127.0.0.1 桥接守护进程 + codex app-server 客户端
+│       ├── bridge-daemon.mjs           # 本地 127.0.0.1 桥接守护进程 + codex app-server 客户端 + 子代理准入隔离
+│       ├── session-source.mjs          # 会话/子代理来源解析器（app-server + SQLite 共用）
 │       ├── watchdog-core.mjs           # 纯函数单调时钟卡死看门狗与有界变更摘要模块
 │       └── codex-ctl.mjs               # 精简 CLI 控制端
 └── tests/                              # 可移植 E2E 回归测试（仅开发验证，不被宿主加载）
-    ├── verify-hooks-e2e.mjs            # `node tests/verify-hooks-e2e.mjs` 一键跑 26 组端到端测试
+    ├── verify-hooks-e2e.mjs            # `node tests/verify-hooks-e2e.mjs` 一键跑 26 组 Hook/Inbox 测试
+    ├── verify-watchdog.mjs             # `node tests/verify-watchdog.mjs` 一键跑 11 组卡死看门狗测试
+    ├── verify-session-tree.mjs         # `node tests/verify-session-tree.mjs` 一键跑 12 组会话树与子代理隔离测试
     └── fixtures/app-server             # 模拟 codex app-server --stdio 测试桩
 ```
 
@@ -158,9 +162,9 @@ codex-supervisor/
      - 或者完全退出 Codex Desktop App 后再使用 `resume` 续聊原会话。
    - 另外，日常派发新任务**不需要打开 Codex Desktop App**——关闭桌面端也能正常复用 `~/.codex` 登录态与历史记录。
 
-2. **为什么右侧面板里看不到我在 Codex Desktop App 里聊过的旧会话？**
-   - 侧边栏下拉列表**仅展示通过 Codex Supervisor 派发、接管（`resume`）或分叉（`fork`）过的监管会话**（日志存放在 `~/.gemini/cache/codex-supervisor/logs/`），不会把你桌面端所有的私人历史会话混进来。
-   - 如果想在右侧面板跟进某个桌面端旧会话，先让 Antigravity 列出本地会话并对它执行一次 `resume` 或 `fork` 即可出现在下拉框中。
+2. **为什么右侧会话抽屉里看不到我在 Codex Desktop App 里聊过的旧会话？**
+   - 侧边栏会话树**仅展示通过 Codex Supervisor 派发、接管（`resume`）或分叉（`fork`）过的监管主会话，以及这些主会话派生的子代理**（日志存放在 `~/.gemini/cache/codex-supervisor/logs/`），不会把你桌面端所有的私人历史会话混进来。
+   - 如果想在右侧面板跟进某个桌面端旧会话，先让 Antigravity 列出本地会话并对它执行一次 `resume` 或 `fork` 即可出现在会话树中。
 
 3. **旧会话与新会话的功能差异（`message_supervisor`）**
    - `codex app-server` 协议仅支持在新建线程（`start`）时注册动态工具，因此只有通过本插件**新建的会话**才会自动拥有原生 `message_supervisor`（主动阶段汇报 / 阻塞请示）工具；
@@ -188,7 +192,7 @@ codex-supervisor/
 
 ### Highlights
 
-- **Native Side-Pane Chat Viewer (`sidecars/codex_panel`)**: Live left (Codex) / right (Antigravity) conversation stream with a 3-tier detail switcher (`Minimal` / `Default` / `Detailed`), workspace & model badges, per-bubble `model · effort` indicators, collapsible command/diff/tool outputs, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
+- **Native Side-Pane Chat Viewer & Slide-Out Session Tree (`sidecars/codex_panel`)**: Live left (Codex) / right (Antigravity) conversation stream with a **right-side slide-out 3-level Session Tree drawer (`Project → Main Session → Subagent`)**, real-time & historical Codex subagent inspection (strictly isolated from supervisor wakeups/hooks), keyword filtering, 3-tier detail switcher (`Minimal` / `Default` / `Detailed`), collapsible long bubbles, workspace & model badges, per-bubble `model · effort` indicators, Antigravity light/dark theme sync, and ETag polling at **zero LLM token cost**.
 - **Zero-Polling Reactive Supervision + Activity-Aware Stall Watchdog + Hook Notifications**: A local `127.0.0.1` bridge daemon (`bridge-daemon.mjs`) holds the `codex app-server --stdio` session (verified against `codex-cli 0.169.1`) and wakes background `wait` calls only on milestones, requests, completion, errors, or genuine turn silence (default 10 min stall watchdog + 30 min per-request hard ceiling, eliminating spurious wakeups on healthy long runs; graceful fallback to 600s fixed wait on older daemons). Even when Antigravity is busy without an active `wait`, bundled `hooks.json` (`PreInvocation` and conditional `Stop` on clients emitting `NO_TOOL_CALL` + `continuationActive: false`) injects fixed-template reminders between tool turns — including deduplicated `turn_watchdog` inbox alerts when an owned running turn stalls or hits the 30 min no-contact ceiling — so Antigravity can safely inspect paginated untrusted Codex payloads (≤16 KiB/page, auto-ACK on complete CLI stdout) via `codex-ctl.mjs inbox` and arm `wait` before going idle.
 - **Native Bidirectional `message_supervisor` Tool**: Codex can proactively push non-blocking progress updates (`wait_for_reply: false`) or pause to ask the supervisor for decisions (`wait_for_reply: true`).
 - **Mid-Turn Steering (`turn/steer`), Approvals & Thread Forking**: Inject corrections while Codex is still working, handle command/patch/permission approvals explicitly, and `fork` Codex Desktop threads cleanly without writer-lock conflicts.
@@ -206,7 +210,7 @@ codex-supervisor/
 agy plugin install https://github.com/cxgit12138/codex-supervisor
 ```
 
-Or clone manually into Antigravity's global plugins directory (append `--branch v1.4.1` to pin a stable release, or download a source archive from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
+Or clone manually into Antigravity's global plugins directory (append `--branch v1.4.2` to pin a stable release, or download a source archive from [GitHub Releases](https://github.com/cxgit12138/codex-supervisor/releases)):
 
 ```powershell
 # Windows (PowerShell)
@@ -220,14 +224,14 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 To upgrade, run `git pull` (or check out the latest release tag), stop any older running bridge daemon via `codex-ctl.mjs stop` after active tasks finish, and restart **Antigravity** once so `hooks.json` and the Sidecar reload cleanly.
 
-Then open the live chat panel via the sidecar **`+`** button → **Codex Supervisor**, and ask Antigravity to delegate a task to Codex. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` to execute the portable E2E suites.
+Then open the live chat panel via the sidecar **`+`** button → **Codex Supervisor**, and ask Antigravity to delegate a task to Codex. See [CHANGELOG.md](CHANGELOG.md) for release history, and run `node tests/verify-hooks-e2e.mjs` / `node tests/verify-watchdog.mjs` / `node tests/verify-session-tree.mjs` to execute all portable E2E suites.
 
 ### Notes & Troubleshooting
 
 - **Codex Desktop writer locks (`already has an active writer`)**: On Windows, once Codex Desktop App opens a thread during a run, it holds the file writer lock until the Desktop App exits. Use **`fork`** to branch the thread cleanly without closing Desktop App, or exit Desktop App before calling `resume`. New sessions do not require Codex Desktop App to be running.
-- **Why older Desktop threads aren't in the side-pane dropdown**: The panel only lists sessions supervised via this plugin (`~/.gemini/cache/codex-supervisor/logs/`). `resume` or `fork` any Desktop thread once to bring it into the panel.
+- **Why older Desktop threads aren't in the side-pane session tree**: The panel only lists sessions supervised via this plugin and subagents spawned by them (`~/.gemini/cache/codex-supervisor/logs/`). `resume` or `fork` any Desktop thread once to bring it into the panel.
 - **`message_supervisor` availability**: Dynamic tools are registered on `thread/start`, so native `message_supervisor` pings/questions apply to newly started threads (resumed/forked threads still support full `send`, `steer`, `interrupt`, approvals, and live side-pane viewing).
-- **Panel missing or Hooks didn't activate after install/update**: Restart the **Antigravity** client once so `hooks.json`, the sidecar backend process, and webview cache initialize cleanly (toggling the plugin in-place may not re-register hooks or re-spawn sidecar processes on some Antigravity builds). If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish to switch to the v1.4.1 daemon.
+- **Panel missing or Hooks didn't activate after install/update**: Restart the **Antigravity** client once so `hooks.json`, the sidecar backend process, and webview cache initialize cleanly (toggling the plugin in-place may not re-register hooks or re-spawn sidecar processes on some Antigravity builds). If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish to switch to the v1.4.2 daemon.
 - **Releasing locks after supervision**: The bridge daemon auto-exits after 60 minutes of idle time, or run `codex-ctl.mjs stop` to release thread locks immediately.
 
 ---

@@ -1,26 +1,33 @@
 /**
  * Codex Supervisor Sidecar Panel Frontend.
  * Polls /api/state with ETag caching, syncs Antigravity theme, renders
- * human-friendly left/right chat bubbles, and switches between Codex sessions.
+ * human-friendly left/right chat bubbles, and provides a V3 minimal
+ * 3-level Session Tree (Project -> Main Session -> Subagent) inside a
+ * right-side slide-out drawer (overlay < 720px, pinnable dual-pane >= 720px).
  */
 (() => {
   const POLL_MS = 1400;
+  const WIDE_BREAKPOINT_PX = 720;
   const COLLAPSE_MAX_PX = 260;
   const COLLAPSE_TRIGGER_PX = COLLAPSE_MAX_PX + 56; // Avoid folding bubbles that only overflow by 1-2 lines
   const CHEVRON_SVG = `<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>`;
-  const CHECK_SVG = `<svg class="session-opt-check" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.5l3 3 6-6.5"/></svg>`;
+  const FOLDER_SVG = `<svg class="tree-proj-ico" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z"/></svg>`;
+  const SUBAGENT_SVG = `<svg class="tree-sub-ico" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v5a2 2 0 0 0 2 2h6"/><path d="M9.5 7.5L12 10l-2.5 2.5"/></svg>`;
   const $ = (id) => document.getElementById(id);
 
   const reducedMotionQuery = typeof window.matchMedia === "function"
     ? window.matchMedia("(prefers-reduced-motion: reduce)")
     : null;
   const prefersReducedMotion = () => Boolean(reducedMotionQuery?.matches);
+  const isWideViewport = () => window.innerWidth >= WIDE_BREAKPOINT_PX;
 
   const VALID_MODES = new Set(["minimal", "default", "detailed"]);
   let initialMode = "default";
+  let initialPinned = false;
   try {
     const saved = localStorage.getItem("codex_panel_detail_mode");
     if (saved && VALID_MODES.has(saved)) initialMode = saved;
+    if (localStorage.getItem("codex_panel_drawer_pinned") === "1") initialPinned = true;
   } catch {}
 
   const state = {
@@ -38,6 +45,7 @@
     lastListKey: "",
     renderedThreadId: "",
     renderedMode: "",
+    renderedMetaSig: "",
     renderedMsgs: [],
     liveVisible: false,
     lastLiveDraft: "",
@@ -45,9 +53,20 @@
     openDetails: new Set(),
     expandedBubbles: new Set(),
     sessions: [],
-    sessionMenuSig: "",
-    sessionMenuOpen: false,
-    highlightedThreadId: "",
+    treeSig: "",
+    drawerOpen: false,
+    drawerPinned: initialPinned,
+    lastWide: isWideViewport(),
+    lastDrawerOpener: null,
+    searchOpen: false,
+    searchQuery: "",
+    collapsedProjects: new Set(),
+    userExpandedProjects: new Set(),
+    userExpandedBranches: new Set(),
+    userCollapsedBranches: new Set(),
+    focusedTreeNodeId: "",
+    visibleTreeNodes: [], // [{ nodeId, kind: "project"|"root"|"subagent", projectKey, threadId, parentNodeId, hasChildren, expanded }]
+    activeParentThreadId: "",
   };
 
   const bubbleAnimCleanups = new WeakMap();
@@ -107,7 +126,6 @@
     }[c]));
 
   function renderInline(line) {
-    // Split on inline code first so `**bold**` inside backticks is never rewritten
     const parts = String(line || "").split(/(`[^`]+`)/g);
     return parts
       .map((part) => {
@@ -122,7 +140,6 @@
   function renderMarkdown(raw) {
     const text = String(raw || "").replace(/\r\n/g, "\n");
     const blocks = [];
-    // Only recognize fenced code blocks starting at line beginning
     const linesAll = text.split("\n");
     let inFence = false;
     let buf = [];
@@ -213,7 +230,7 @@
     const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
     if (diffSec < 60) return "刚刚";
     const diffMin = Math.floor(diffSec / 60);
-    if (diffMin < 60) return `${diffMin}分钟前`;
+    if (diffMin < 60) return `${diffMin}分前`;
     const diffHr = Math.floor(diffMin / 60);
     if (diffHr < 24) return `${diffHr}小时前`;
     const diffDay = Math.floor(diffHr / 24);
@@ -237,75 +254,202 @@
     return parts[parts.length - 1] || p;
   }
 
-  function syncMenuHighlight(scrollIntoView = false) {
-    const menu = $("session-menu");
-    if (!menu) return;
-    let activeOptId = "";
-    for (const opt of menu.querySelectorAll(".session-opt")) {
-      const hit = opt.dataset.threadId === state.highlightedThreadId;
-      opt.classList.toggle("is-highlighted", hit);
-      if (hit) {
-        activeOptId = opt.id;
-        if (scrollIntoView) opt.scrollIntoView({ block: "nearest" });
+  function isStatusActive(st) {
+    return st === "running" || st === "waiting_input";
+  }
+
+  function isDrawerPinnedActive() {
+    return isWideViewport() && state.drawerPinned;
+  }
+
+  function isDrawerVisible() {
+    return isDrawerPinnedActive() || state.drawerOpen;
+  }
+
+  // ---------- Right-Side Slide-Out Drawer Layout & Focus Management ----------
+  function getDrawerFocusableEls() {
+    const drawer = $("session-drawer");
+    if (!drawer) return [];
+    // Compute strictly tabbable elements (exclude tabindex="-1" so Tab trap matches real browser Tab order)
+    const selector = 'button:not([disabled]):not(.hidden):not([tabindex="-1"]), input:not([disabled]):not(.hidden):not([tabindex="-1"]), [tabindex="0"]';
+    return Array.from(drawer.querySelectorAll(selector)).filter((el) => {
+      if (el.closest(".hidden")) return false;
+      const ti = el.getAttribute("tabindex");
+      if (ti === "-1") return false;
+      return el.offsetParent !== null || el === document.activeElement;
+    });
+  }
+
+  function syncDrawerChrome() {
+    const panelShell = $("panel-shell");
+    const chatCol = $("chat-column");
+    const drawer = $("session-drawer");
+    const backdrop = $("drawer-backdrop");
+    const trig = $("session-trigger");
+    const toggleBtn = $("drawer-toggle-btn");
+    const pinBtn = $("drawer-pin-btn");
+    const searchWrap = $("drawer-search-wrap");
+    const searchBtn = $("drawer-search-btn");
+    const searchClear = $("tree-search-clear");
+
+    const wide = isWideViewport();
+    const pinned = isDrawerPinnedActive();
+    const open = isDrawerVisible();
+    const modal = open && !pinned;
+
+    if (panelShell) panelShell.classList.toggle("is-pinned", pinned);
+    if (drawer) {
+      drawer.classList.toggle("is-open", open);
+      // Immediately disable drawer interaction on close (even during 230ms slide-out animation)
+      drawer.inert = !open;
+      drawer.setAttribute("aria-hidden", open ? "false" : "true");
+      drawer.setAttribute("role", modal ? "dialog" : "region");
+      drawer.setAttribute("aria-modal", modal ? "true" : "false");
+    }
+    if (backdrop) {
+      backdrop.classList.toggle("is-open", modal);
+      backdrop.setAttribute("aria-hidden", modal ? "false" : "true");
+    }
+    if (chatCol) {
+      chatCol.inert = modal;
+      if (modal) chatCol.setAttribute("aria-hidden", "true");
+      else chatCol.removeAttribute("aria-hidden");
+    }
+    if (trig) trig.setAttribute("aria-expanded", open ? "true" : "false");
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", open ? "true" : "false");
+      toggleBtn.classList.toggle("is-active", open);
+      toggleBtn.title = open ? "收起会话树" : "打开会话树";
+    }
+    if (pinBtn) {
+      pinBtn.classList.toggle("hidden", !wide);
+      pinBtn.classList.toggle("is-active", pinned);
+      pinBtn.setAttribute("aria-pressed", pinned ? "true" : "false");
+      pinBtn.title = pinned ? "取消钉住" : "钉住到右侧";
+    }
+    if (searchWrap) searchWrap.classList.toggle("hidden", !state.searchOpen);
+    if (searchBtn) {
+      searchBtn.classList.toggle("is-active", state.searchOpen);
+      searchBtn.setAttribute("aria-expanded", state.searchOpen ? "true" : "false");
+    }
+    if (searchClear) searchClear.classList.toggle("hidden", !state.searchQuery);
+  }
+
+  function scrollNodeIntoTreeView(treeEl, targetEl) {
+    if (!treeEl || !targetEl) return;
+    // Scroll ONLY #session-tree vertically; never use scrollIntoView() which can horizontally scroll ancestor containers during drawer slide-in
+    const tRect = treeEl.getBoundingClientRect();
+    const eRect = targetEl.getBoundingClientRect();
+    const pad = 6;
+    if (eRect.top < tRect.top + pad) {
+      treeEl.scrollTop -= (tRect.top + pad) - eRect.top;
+    } else if (eRect.bottom > tRect.bottom - pad) {
+      treeEl.scrollTop += eRect.bottom - (tRect.bottom - pad);
+    }
+  }
+
+  function focusTreeNodeById(nodeId, scrollIntoView = true) {
+    const treeEl = $("session-tree");
+    if (!treeEl || !nodeId) return false;
+    state.focusedTreeNodeId = nodeId;
+    let targetEl = null;
+    for (const el of treeEl.querySelectorAll("[data-node-id]")) {
+      const hit = el.dataset.nodeId === nodeId;
+      el.setAttribute("tabindex", hit ? "0" : "-1");
+      if (hit) targetEl = el;
+    }
+    if (targetEl) {
+      if (scrollIntoView) scrollNodeIntoTreeView(treeEl, targetEl);
+      targetEl.focus({ preventScroll: true });
+      return true;
+    }
+    return false;
+  }
+
+  function resolveInitialTreeFocusNodeId() {
+    const activeId = state.selectedThreadId || state.data?.activeThreadId || "";
+    if (activeId) {
+      const hit = state.visibleTreeNodes.find((n) => n.threadId === activeId);
+      if (hit) return hit.nodeId;
+      const activeSession = state.sessions.find((s) => s.threadId === activeId);
+      if (activeSession?.projectKey) {
+        const projHit = state.visibleTreeNodes.find((n) => n.kind === "project" && n.projectKey === activeSession.projectKey);
+        if (projHit) return projHit.nodeId;
       }
     }
-    if (activeOptId) menu.setAttribute("aria-activedescendant", activeOptId);
-    else menu.removeAttribute("aria-activedescendant");
+    return state.visibleTreeNodes[0]?.nodeId || "";
   }
 
-  function updateSessionMenuMaxHeight() {
-    const trigger = $("session-trigger");
-    const menu = $("session-menu");
-    if (!trigger || !menu) return;
-    const rect = trigger.getBoundingClientRect();
-    const avail = Math.max(0, Math.floor(window.innerHeight - rect.bottom - 10));
-    menu.style.maxHeight = `${Math.min(350, avail)}px`;
-  }
-
-  function refreshMenuRelativeTimes() {
-    const menu = $("session-menu");
-    if (!menu) return;
-    for (const el of menu.querySelectorAll(".session-opt-time[data-ts]")) {
-      el.textContent = fmtRelTime(el.dataset.ts);
+  function refreshTreeRelativeTimes() {
+    const treeEl = $("session-tree");
+    if (!treeEl) return;
+    for (const el of treeEl.querySelectorAll("[data-rel-ts]")) {
+      const ts = el.dataset.relTs;
+      if (ts) el.textContent = fmtRelTime(ts);
     }
   }
 
-  function openSessionMenu(initialThreadId = null) {
-    const trigger = $("session-trigger");
-    const menu = $("session-menu");
-    if (!trigger || !menu || trigger.disabled || !state.sessions.length) return;
-    state.sessionMenuOpen = true;
-    refreshMenuRelativeTimes();
-    updateSessionMenuMaxHeight();
-    menu.classList.remove("hidden");
-    trigger.setAttribute("aria-expanded", "true");
-    state.highlightedThreadId =
-      initialThreadId ||
-      state.selectedThreadId ||
-      state.data?.activeThreadId ||
-      state.sessions[0]?.threadId ||
-      "";
-    syncMenuHighlight(true);
-    menu.focus({ preventScroll: true });
-  }
-
-  function closeSessionMenu(restoreFocus = false) {
-    const trigger = $("session-trigger");
-    const menu = $("session-menu");
-    if (!state.sessionMenuOpen) return;
-    state.sessionMenuOpen = false;
-    if (menu) menu.classList.add("hidden");
-    if (trigger) {
-      trigger.setAttribute("aria-expanded", "false");
-      if (restoreFocus) trigger.focus({ preventScroll: true });
+  function openDrawer(openerEl = null) {
+    if (isDrawerPinnedActive()) {
+      const targetId = resolveInitialTreeFocusNodeId();
+      if (targetId) focusTreeNodeById(targetId, true);
+      return;
+    }
+    state.lastDrawerOpener = openerEl || document.activeElement || $("drawer-toggle-btn");
+    state.drawerOpen = true;
+    refreshTreeRelativeTimes();
+    syncDrawerChrome();
+    const targetId = resolveInitialTreeFocusNodeId();
+    if (targetId) {
+      focusTreeNodeById(targetId, true);
+    } else {
+      $("drawer-close-btn")?.focus({ preventScroll: true });
     }
   }
 
-  function selectSession(threadId) {
+  function restoreFocusAfterDrawerClose() {
+    const opener = state.lastDrawerOpener;
+    const toggleBtn = $("drawer-toggle-btn");
+    if (opener instanceof HTMLElement && opener.isConnected && !opener.disabled && !opener.closest(".hidden")) {
+      opener.focus({ preventScroll: true });
+    } else if (toggleBtn && !toggleBtn.disabled) {
+      toggleBtn.focus({ preventScroll: true });
+    }
+  }
+
+  function closeDrawer(restoreFocus = false) {
+    if (isDrawerPinnedActive()) {
+      state.drawerPinned = false;
+      try { localStorage.setItem("codex_panel_drawer_pinned", "0"); } catch {}
+    }
+    const wasOpen = state.drawerOpen || $("session-drawer")?.classList.contains("is-open");
+    state.drawerOpen = false;
+    syncDrawerChrome();
+    if (restoreFocus && wasOpen) {
+      restoreFocusAfterDrawerClose();
+    }
+  }
+
+  function selectSession(threadId, closeOverlay = true) {
     if (!threadId) return;
     const prevId = state.selectedThreadId || state.data?.activeThreadId || "";
-    closeSessionMenu(true);
-    if (threadId === prevId) return;
+    const target = state.sessions.find((s) => s.threadId === threadId);
+    if (target) {
+      state.collapsedProjects.delete(target.projectKey);
+      state.userExpandedProjects.add(target.projectKey);
+      const parentId = target.rootParentThreadId || target.parentThreadId;
+      if (target.isSubagent && parentId) {
+        state.userCollapsedBranches.delete(parentId);
+        state.userExpandedBranches.add(parentId);
+      }
+    }
+    if (closeOverlay && !isDrawerPinnedActive()) {
+      closeDrawer(true);
+    }
+    if (threadId === prevId) {
+      renderSessions(state.sessions, threadId);
+      return;
+    }
     cancelAutoScroll();
     state.selectedThreadId = threadId;
     state.etag = "";
@@ -313,91 +457,384 @@
     poll(true);
   }
 
-  // ---------- Render ----------
+  // ---------- Build & Render V3 3-Level Session Tree ----------
+  function isBranchExpanded(root, subs, activeId, hasSearch) {
+    if (!subs.length) return false;
+    if (hasSearch) return true;
+    if (state.userCollapsedBranches.has(root.threadId)) return false;
+    if (state.userExpandedBranches.has(root.threadId)) return true;
+    if (subs.some((c) => c.threadId === activeId)) return true;
+    return (root.activeSubagentCount || 0) > 0;
+  }
+
+  function isProjectCollapsed(proj, activeId, hasSearch) {
+    if (hasSearch) return false;
+    if (state.collapsedProjects.has(proj.projectKey)) return true;
+    if (state.userExpandedProjects.has(proj.projectKey)) return false;
+    return false;
+  }
+
+  function buildSessionTree(sessions, query) {
+    const q = String(query || "").trim().toLowerCase();
+    const roots = [];
+    const subsByRoot = new Map();
+    for (const s of sessions) {
+      if (s.isSubagent) {
+        const rid = s.rootParentThreadId || s.parentThreadId;
+        if (!rid) continue;
+        if (!subsByRoot.has(rid)) subsByRoot.set(rid, []);
+        subsByRoot.get(rid).push(s);
+      } else {
+        roots.push(s);
+      }
+    }
+
+    const projectsMap = new Map();
+    for (const root of roots) {
+      const subs = subsByRoot.get(root.threadId) || [];
+      const projName = root.projectName || (root.cwd ? basename(root.cwd) : "未分组会话");
+      const projKey = root.projectKey || "__ungrouped__";
+      const projHit = !q || projName.toLowerCase().includes(q);
+      const rootHit = !q || String(root.name || "").toLowerCase().includes(q);
+      const matchingSubs = q
+        ? subs.filter((c) => {
+            const hay = `${c.shortName || ""} ${c.name || ""} ${c.agentNickname || ""} ${c.agentPath || ""}`.toLowerCase();
+            return hay.includes(q);
+          })
+        : subs;
+      if (q && !projHit && !rootHit && matchingSubs.length === 0) continue;
+
+      if (!projectsMap.has(projKey)) {
+        projectsMap.set(projKey, {
+          projectKey: projKey,
+          projectName: projName,
+          roots: [],
+          hasActive: false,
+          latestMtime: 0,
+        });
+      }
+      const proj = projectsMap.get(projKey);
+      const shownSubs = projHit || rootHit ? subs : matchingSubs;
+      const activeSubs = shownSubs.filter((c) => isStatusActive(c.status)).length;
+      const groupActive = isStatusActive(root.status) || activeSubs > 0;
+      const groupMtime = Math.max(root.mtimeMs || 0, ...shownSubs.map((c) => c.mtimeMs || 0));
+      if (groupActive) proj.hasActive = true;
+      if (groupMtime > proj.latestMtime) proj.latestMtime = groupMtime;
+      proj.roots.push({ root, subs: shownSubs, activeSubs });
+    }
+
+    return Array.from(projectsMap.values()).sort((a, b) => {
+      const aAct = a.hasActive ? 1 : 0;
+      const bAct = b.hasActive ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      if (b.latestMtime !== a.latestMtime) return b.latestMtime - a.latestMtime;
+      return a.projectKey.localeCompare(b.projectKey);
+    });
+  }
+
+  function countForSessionInTrigger(session) {
+    if (!session) return 0;
+    if (session.isSubagent) {
+      const counts = session.counts || {};
+      if (state.detailMode === "minimal") return counts.core ?? session.visibleCount ?? 0;
+      if (state.detailMode === "detailed") return (counts.core || 0) + (counts.narration || 0) + (counts.tool || 0);
+      return session.displayCount ?? ((counts.core || 0) + (counts.narration || 0));
+    }
+    return session.visibleCount || 0;
+  }
+
   function renderSessions(sessions, activeId) {
     state.sessions = sessions;
     const trigger = $("session-trigger");
     const trigTitle = $("session-trigger-title");
     const trigCount = $("session-trigger-count");
-    const menu = $("session-menu");
-    if (!trigger || !trigTitle || !menu) return;
+    const subBadge = $("session-sub-badge");
+    const activeDot = $("drawer-active-dot");
+    const parentBackWrap = $("parent-back-wrap");
+    const parentBackBtn = $("parent-back-btn");
+    const treeEl = $("session-tree");
+    if (!trigger || !trigTitle || !treeEl) return;
 
+    const hasAnyActive = sessions.some((s) => isStatusActive(s.status));
+    if (activeDot) activeDot.classList.toggle("hidden", !hasAnyActive);
+
+    const hadTreeFocusBeforeEmpty =
+      document.activeElement instanceof HTMLElement && treeEl.contains(document.activeElement);
     if (!sessions.length) {
       trigTitle.textContent = "暂无会话";
       if (trigCount) trigCount.classList.add("hidden");
+      if (subBadge) subBadge.classList.add("hidden");
+      if (parentBackWrap) parentBackWrap.classList.add("hidden");
+      state.activeParentThreadId = "";
       trigger.disabled = true;
-      closeSessionMenu(false);
-      if (state.sessionMenuSig !== "__empty__") {
-        menu.innerHTML = `<div class="session-empty">暂无会话记录</div>`;
-        state.sessionMenuSig = "__empty__";
+      if (state.treeSig !== "__empty__") {
+        treeEl.innerHTML = `<div class="tree-empty">暂无会话记录</div>`;
+        state.visibleTreeNodes = [];
+        state.focusedTreeNodeId = "";
+        state.treeSig = "__empty__";
+        if (hadTreeFocusBeforeEmpty && isDrawerVisible()) {
+          ($("drawer-close-btn") || $("drawer-search-btn"))?.focus({ preventScroll: true });
+        }
       }
       return;
     }
 
     trigger.disabled = false;
     const current = sessions.find((s) => s.threadId === activeId) || sessions[0];
+    const currentParentId = current.isSubagent ? (current.rootParentThreadId || current.parentThreadId || "") : "";
+    const parentSession = currentParentId ? sessions.find((s) => s.threadId === currentParentId) : null;
+    state.activeParentThreadId = parentSession ? parentSession.threadId : "";
+
     trigTitle.textContent = current.name || `会话 ${current.threadId.slice(0, 8)}`;
     trigTitle.title = current.name || "";
+    if (subBadge) subBadge.classList.toggle("hidden", !current.isSubagent);
     if (trigCount) {
-      trigCount.textContent = `${current.visibleCount || 0}条`;
+      trigCount.textContent = `${countForSessionInTrigger(current)}条`;
       trigCount.classList.remove("hidden");
     }
+    if (parentBackWrap && parentBackBtn) {
+      if (parentSession) {
+        parentBackWrap.classList.remove("hidden");
+        parentBackBtn.title = `返回主会话：${parentSession.name || parentSession.threadId}`;
+      } else {
+        parentBackWrap.classList.add("hidden");
+      }
+    }
 
-    const menuSig = sessions
-      .map((s) => `${s.threadId}:${s.status}:${s.name}:${s.cwd || ""}:${s.model || ""}:${s.visibleCount}:${s.updatedAt || ""}`)
-      .join("|") + `#${activeId || ""}`;
-    if (menuSig === state.sessionMenuSig) return;
-    state.sessionMenuSig = menuSig;
+    const q = state.searchQuery.trim();
+    const tree = buildSessionTree(sessions, q);
+    const hasSearch = q.length > 0;
 
-    const prevScrollTop = menu.scrollTop;
-    const hadMenuFocus =
-      state.sessionMenuOpen &&
-      (document.activeElement === menu || menu.contains(document.activeElement));
-    menu.innerHTML = sessions
-      .map((s, idx) => {
-        const selected = s.threadId === activeId;
-        const st = s.status || "idle";
-        const metaParts = [];
-        if (s.cwd) metaParts.push(basename(s.cwd));
-        if (s.model) metaParts.push(s.model);
-        metaParts.push(`${s.visibleCount || 0}条`);
-        const metaHtml = metaParts
-          .map((p) => `<span class="session-opt-meta-item">${esc(p)}</span>`)
-          .join(`<span class="session-opt-sep">·</span>`);
-        const relTime = fmtRelTime(s.updatedAt);
-        const optId = `session-opt-${idx}`;
+    // Snapshot previous visible tree nodes BEFORE redraw so vanishing focused nodes walk their real previous ancestor chain
+    const prevNodeMap = new Map(state.visibleTreeNodes.map((n) => [n.nodeId, n]));
+    const prevScrollTop = treeEl.scrollTop;
+    const activeEl = document.activeElement;
+    const hadTreeFocus = activeEl instanceof HTMLElement && treeEl.contains(activeEl);
+    const prevFocusedNodeId = hadTreeFocus
+      ? (activeEl.closest("[data-node-id]")?.dataset.nodeId || state.focusedTreeNodeId)
+      : state.focusedTreeNodeId;
+
+    const stateSig = [
+      q,
+      activeId || "",
+      Array.from(state.collapsedProjects).sort().join(","),
+      Array.from(state.userExpandedProjects).sort().join(","),
+      Array.from(state.userExpandedBranches).sort().join(","),
+      Array.from(state.userCollapsedBranches).sort().join(","),
+      sessions
+        .map((s) =>
+          `${s.threadId}:${s.isSubagent ? 1 : 0}:${s.parentThreadId || ""}:${s.rootParentThreadId || ""}:${s.projectKey || ""}:${s.projectName || ""}:${s.status}:${s.name || ""}:${s.shortName || ""}:${s.agentPath || ""}:${s.agentNickname || ""}:${s.model || ""}:${s.visibleCount || 0}:${s.displayCount || 0}:${s.updatedAt || ""}:${s.subagentCount || 0}:${s.activeSubagentCount || 0}`
+        )
+        .join("|"),
+    ].join("##");
+
+    if (stateSig === state.treeSig) {
+      return;
+    }
+    state.treeSig = stateSig;
+
+    if (!tree.length) {
+      treeEl.innerHTML = `<div class="tree-empty">没有匹配的会话</div>`;
+      state.visibleTreeNodes = [];
+      state.focusedTreeNodeId = "";
+      if (hadTreeFocus && isDrawerVisible()) {
+        const fallbackCtrl = state.searchOpen ? $("tree-search") : ($("drawer-search-btn") || $("drawer-close-btn"));
+        fallbackCtrl?.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    const visibleNodes = [];
+    let groupSeq = 0;
+    const html = tree
+      .map((proj) => {
+        const projNodeId = `proj:${proj.projectKey}`;
+        const projGroupId = `tree-grp-${++groupSeq}`;
+        const collapsed = isProjectCollapsed(proj, activeId, hasSearch);
+        visibleNodes.push({
+          nodeId: projNodeId,
+          kind: "project",
+          projectKey: proj.projectKey,
+          threadId: null,
+          parentNodeId: null,
+          hasChildren: proj.roots.length > 0,
+          expanded: !collapsed,
+        });
+
+        const rootsHtml = collapsed
+          ? ""
+          : proj.roots
+              .map(({ root, subs, activeSubs }) => {
+                const rootNodeId = `root:${root.threadId}`;
+                const rootGroupId = `tree-grp-${++groupSeq}`;
+                const selected = root.threadId === activeId;
+                const hasSubs = subs.length > 0;
+                const expanded = isBranchExpanded(root, subs, activeId, hasSearch);
+                const rootStatus = root.status || "idle";
+                const showRootDot = rootStatus === "running" || rootStatus === "waiting_input" || rootStatus === "error";
+                const relTime = fmtRelTime(root.updatedAt);
+
+                visibleNodes.push({
+                  nodeId: rootNodeId,
+                  kind: "root",
+                  projectKey: proj.projectKey,
+                  threadId: root.threadId,
+                  parentNodeId: projNodeId,
+                  hasChildren: hasSubs,
+                  expanded,
+                });
+
+                const subsHtml = expanded
+                  ? `<div id="${rootGroupId}" class="tree-sub-branch" role="group">
+                      ${subs
+                        .map((sub) => {
+                          const subNodeId = `sub:${sub.threadId}`;
+                          const subSel = sub.threadId === activeId;
+                          const subSt = sub.status || "idle";
+                          const rightText =
+                            subSt === "running"
+                              ? "运行中"
+                              : subSt === "waiting_input"
+                              ? "等待回复"
+                              : subSt === "error"
+                              ? "出错"
+                              : fmtRelTime(sub.updatedAt);
+                          const rightTsAttr = subSt === "idle" && sub.updatedAt ? ` data-rel-ts="${esc(sub.updatedAt)}"` : "";
+                          const tipParts = [sub.name || sub.shortName];
+                          if (sub.model) tipParts.push(sub.model);
+                          if (sub.parentThreadId && sub.parentThreadId !== root.threadId) {
+                            tipParts.push(`直属父代理 ${sub.parentThreadId.slice(0, 8)}`);
+                          }
+                          visibleNodes.push({
+                            nodeId: subNodeId,
+                            kind: "subagent",
+                            projectKey: proj.projectKey,
+                            threadId: sub.threadId,
+                            parentNodeId: rootNodeId,
+                            hasChildren: false,
+                            expanded: false,
+                          });
+                          return `
+                            <button
+                              type="button"
+                              class="tree-sub-row${subSel ? " is-selected" : ""}"
+                              role="treeitem"
+                              aria-level="3"
+                              aria-selected="${subSel ? "true" : "false"}"
+                              tabindex="-1"
+                              data-node-id="${esc(subNodeId)}"
+                              data-thread-id="${esc(sub.threadId)}"
+                              title="${esc(tipParts.join(" · "))}"
+                            >
+                              ${SUBAGENT_SVG}
+                              <span class="tree-sub-name">${esc(sub.shortName || sub.name || `子代理 ${sub.threadId.slice(0, 8)}`)}</span>
+                              <span class="tree-sub-status st-${esc(subSt)}"${rightTsAttr}>${esc(rightText)}</span>
+                            </button>`;
+                        })
+                        .join("")}
+                    </div>`
+                  : "";
+
+                const mainTipParts = [root.name || `会话 ${root.threadId.slice(0, 8)}`];
+                if (root.model) mainTipParts.push(root.model);
+                mainTipParts.push(`${root.visibleCount || 0}条`);
+
+                return `
+                  <div class="tree-root-wrap" role="none">
+                    <div class="tree-root-row${selected ? " is-selected" : ""}" title="${esc(mainTipParts.join(" · "))}">
+                      <button
+                        type="button"
+                        class="tree-root-select"
+                        role="treeitem"
+                        aria-level="2"
+                        aria-selected="${selected ? "true" : "false"}"
+                        ${hasSubs ? `aria-expanded="${expanded ? "true" : "false"}"` : ""}
+                        ${expanded ? `aria-owns="${rootGroupId}"` : ""}
+                        tabindex="-1"
+                        data-node-id="${esc(rootNodeId)}"
+                        data-thread-id="${esc(root.threadId)}"
+                      >
+                        ${showRootDot ? `<span class="tree-live-dot dot-${esc(rootStatus)}" aria-hidden="true"></span>` : ""}
+                        <span class="tree-root-name">${esc(root.name || `会话 ${root.threadId.slice(0, 8)}`)}</span>
+                      </button>
+                      ${
+                        hasSubs
+                          ? `<button
+                              type="button"
+                              class="tree-branch-pill${activeSubs > 0 ? " has-active" : ""}"
+                              data-toggle-branch="${esc(root.threadId)}"
+                              tabindex="-1"
+                              aria-label="${expanded ? "收起" : "展开"} ${subs.length} 个子代理"
+                              title="${expanded ? "收起子代理" : `展开 ${subs.length} 个子代理`}"
+                            >
+                              <span>${subs.length}</span>
+                              <svg class="tree-chev${expanded ? "" : " is-collapsed"}" width="9" height="9" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+                            </button>`
+                          : ""
+                      }
+                      ${relTime ? `<span class="tree-time" data-rel-ts="${esc(root.updatedAt || "")}">${esc(relTime)}</span>` : ""}
+                    </div>
+                    ${subsHtml}
+                  </div>`;
+              })
+              .join("");
+
         return `
-          <button
-            type="button"
-            id="${optId}"
-            class="session-opt${selected ? " is-selected" : ""}"
-            role="option"
-            tabindex="-1"
-            aria-selected="${selected ? "true" : "false"}"
-            data-thread-id="${esc(s.threadId)}"
-          >
-            <span class="session-opt-top">
-              <span class="session-opt-dot dot-${esc(st)}" title="${esc(statusLabel(st))}"></span>
-              <span class="session-opt-name">${esc(s.name || `会话 ${s.threadId.slice(0, 8)}`)}</span>
-              ${relTime ? `<span class="session-opt-time" data-ts="${esc(s.updatedAt || "")}">${esc(relTime)}</span>` : ""}
-              ${selected ? CHECK_SVG : ""}
-            </span>
-            <span class="session-opt-meta">${metaHtml}</span>
-          </button>`;
+          <section class="tree-proj-section" role="none">
+            <button
+              type="button"
+              class="tree-proj-btn"
+              role="treeitem"
+              aria-level="1"
+              aria-expanded="${collapsed ? "false" : "true"}"
+              aria-selected="false"
+              ${collapsed ? "" : `aria-owns="${projGroupId}"`}
+              tabindex="-1"
+              data-node-id="${esc(projNodeId)}"
+              data-toggle-project="${esc(proj.projectKey)}"
+              title="${esc(proj.projectName)}"
+            >
+              ${FOLDER_SVG}
+              <span class="tree-proj-name">${esc(proj.projectName)}</span>
+              ${collapsed ? `<span class="tree-proj-count">${proj.roots.length}</span>` : ""}
+              <svg class="tree-chev${collapsed ? " is-collapsed" : ""}" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg>
+            </button>
+            ${collapsed ? "" : `<div id="${projGroupId}" class="tree-proj-children" role="group">${rootsHtml}</div>`}
+          </section>`;
       })
       .join("");
-    if (state.sessionMenuOpen) {
-      menu.scrollTop = prevScrollTop;
-      if (!sessions.some((s) => s.threadId === state.highlightedThreadId)) {
-        state.highlightedThreadId = activeId || sessions[0].threadId;
+
+    state.visibleTreeNodes = visibleNodes;
+    treeEl.innerHTML = html;
+    treeEl.scrollTop = prevScrollTop;
+
+    // Resolve roving tabindex & restore focus to same node or nearest surviving previous ancestor
+    const visibleIdSet = new Set(visibleNodes.map((n) => n.nodeId));
+    let nextFocusId = prevFocusedNodeId;
+    if (!nextFocusId || !visibleIdSet.has(nextFocusId)) {
+      let anc = prevNodeMap.get(prevFocusedNodeId)?.parentNodeId || null;
+      let resolvedAnc = "";
+      let hops = 0;
+      while (anc && hops < 8) {
+        if (visibleIdSet.has(anc)) {
+          resolvedAnc = anc;
+          break;
+        }
+        anc = prevNodeMap.get(anc)?.parentNodeId || null;
+        hops += 1;
       }
-      syncMenuHighlight(false);
-      if (hadMenuFocus && document.activeElement !== menu) {
-        menu.focus({ preventScroll: true });
-      }
+      nextFocusId = resolvedAnc || resolveInitialTreeFocusNodeId();
+    }
+    state.focusedTreeNodeId = nextFocusId;
+    for (const el of treeEl.querySelectorAll("[data-node-id]")) {
+      el.setAttribute("tabindex", el.dataset.nodeId === nextFocusId ? "0" : "-1");
+    }
+    if (hadTreeFocus && isDrawerVisible() && nextFocusId) {
+      focusTreeNodeById(nextFocusId, false);
     }
   }
 
+  // ---------- Chat Bubble Rendering (100% preserving v1.4.1 incremental append, settle & hysteresis) ----------
   function messageVisibleInMode(m, mode) {
     const tier = m.tier || "core";
     if (mode === "detailed") return true;
@@ -411,12 +848,12 @@
     if (label) label.textContent = expanded ? "收起" : "显示更多";
   }
 
-  function buildMessageHtml(m, threadId) {
+  function buildMessageHtml(m, threadId, activeMeta) {
     if (m.side === "system") {
       return `<div class="msg-row side-system" data-row-id="${esc(m.id)}"><span class="system-divider">${esc(m.text)}</span></div>`;
     }
     const isSup = m.side === "supervisor";
-    const role = isSup ? "Antigravity" : "Codex";
+    const role = m.roleLabel || (isSup ? (activeMeta?.isSubagent ? "父 Codex" : "Antigravity") : (activeMeta?.isSubagent ? (activeMeta.agentNickname || "子代理") : "Codex"));
     const isCollapsible = (m.tier || "core") !== "tool";
     const cls = [
       "bubble",
@@ -436,7 +873,7 @@
       <div class="msg-row side-${m.side}" data-row-id="${esc(m.id)}">
         <div class="${cls}" data-bubble-id="${esc(m.id)}"${isCollapsible ? ' data-collapsible="1"' : ""}>
           <div class="bubble-head">
-            <span class="role-name">${role}</span>
+            <span class="role-name">${esc(role)}</span>
             ${m.badge ? `<span class="badge tone-${esc(m.tone || "muted")}">${esc(m.badge)}</span>` : ""}
             ${m.sub ? `<span class="meta-sub">${esc(m.sub)}</span>` : ""}
             <span class="msg-time">${esc(fmtTime(m.ts))}</span>
@@ -457,14 +894,19 @@
       const body = wrap?.querySelector(".bubble-body");
       const btn = bubble.querySelector(".bubble-expand-btn");
       if (!wrap || !body || !btn) continue;
-      // Clear any mid-flight animation inline styles before measuring/syncing
       const cancelAnim = bubbleAnimCleanups.get(wrap);
       if (cancelAnim) cancelAnim();
       const fullHeight = body.scrollHeight;
       const needsCollapse = fullHeight > COLLAPSE_TRIGGER_PX;
       if (!needsCollapse) {
+        const wasFocused = document.activeElement === btn;
         wrap.classList.remove("is-collapsed");
         btn.classList.add("hidden");
+        // P2: if re-measure hides a focused expand button, move focus safely to the same message bubble
+        if (wasFocused) {
+          if (!bubble.hasAttribute("tabindex")) bubble.setAttribute("tabindex", "-1");
+          bubble.focus({ preventScroll: true });
+        }
         continue;
       }
       const key = `${threadId}:${bubble.dataset.bubbleId}`;
@@ -523,6 +965,7 @@
     return (
       String(a.id) === String(b.id) &&
       (a.side || "") === (b.side || "") &&
+      (a.roleLabel || "") === (b.roleLabel || "") &&
       (a.tier || "") === (b.tier || "") &&
       (a.badge || "") === (b.badge || "") &&
       (a.tone || "") === (b.tone || "") &&
@@ -539,6 +982,7 @@
     const list = $("chat-list");
     const empty = $("empty-state");
     const liveBox = $("live-indicator");
+    const liveRole = $("live-role-name");
     const liveDraft = $("live-draft");
 
     const active = data.active;
@@ -552,6 +996,7 @@
       state.lastListKey = "";
       state.renderedThreadId = "";
       state.renderedMode = "";
+      state.renderedMetaSig = "";
       state.renderedMsgs = [];
       state.liveVisible = false;
       state.lastLiveDraft = "";
@@ -579,7 +1024,8 @@
     chips.innerHTML = chipItems.join("");
 
     const filtered = (active.messages || []).filter((m) => messageVisibleInMode(m, state.detailMode));
-    const listKey = `${meta.threadId}|${state.detailMode}|${meta.mtimeMs || 0}|${meta.size || 0}|${filtered.length}`;
+    const nextMetaSig = `${meta.isSubagent ? 1 : 0}|${meta.agentNickname || ""}`;
+    const listKey = `${meta.threadId}|${state.detailMode}|${nextMetaSig}|${active.contentVersion || `${meta.mtimeMs || 0}:${meta.size || 0}`}|${filtered.length}`;
     const wasSameThread = Boolean(state.renderedThreadId) && state.renderedThreadId === meta.threadId;
     const prevLiveVisible = wasSameThread && state.liveVisible;
     const prevLiveDraft = wasSameThread ? state.lastLiveDraft : "";
@@ -590,6 +1036,7 @@
       const sameVisibleList =
         wasSameThread &&
         state.renderedMode === state.detailMode &&
+        state.renderedMetaSig === nextMetaSig &&
         filtered.length > 0 &&
         filtered.length === state.renderedMsgs.length &&
         list.children.length === state.renderedMsgs.length &&
@@ -599,17 +1046,18 @@
         !sameVisibleList &&
         wasSameThread &&
         state.renderedMode === state.detailMode &&
+        state.renderedMetaSig === nextMetaSig &&
         state.renderedMsgs.length > 0 &&
         filtered.length > state.renderedMsgs.length &&
         list.children.length === state.renderedMsgs.length &&
         state.renderedMsgs.every((prevMsg, i) => sameRenderedMessage(prevMsg, filtered[i]));
 
       if (sameVisibleList) {
-        // Hidden tool/meta log writes changed file size/mtime without altering visible bubbles; skip DOM rebuild
+        // Hidden tool/meta log writes changed file version without altering visible bubbles; skip DOM rebuild
       } else if (canAppend) {
         const added = filtered.slice(state.renderedMsgs.length);
         const tpl = document.createElement("template");
-        tpl.innerHTML = added.map((m) => buildMessageHtml(m, meta.threadId)).join("");
+        tpl.innerHTML = added.map((m) => buildMessageHtml(m, meta.threadId, meta)).join("");
         const addedRows = Array.from(tpl.content.children);
         const animateStart = addedRows.length > 4 ? addedRows.length - 3 : 0;
         const addedBubbles = [];
@@ -644,7 +1092,6 @@
         state.renderedMsgs = filtered;
         appendedNew = true;
       } else {
-        // Save open <details> under the PREVIOUSLY rendered thread ID (never attribute to newly switched thread)
         const prevTid = state.renderedThreadId || meta.threadId;
         for (const det of list.querySelectorAll("details[data-msg-id]")) {
           const key = `${prevTid}:${det.dataset.msgId}`;
@@ -667,7 +1114,7 @@
         if (!filtered.length) {
           list.innerHTML = `<div class="empty-state"><div class="empty-desc">当前档位暂无可显示的对话消息${meta.processCount ? "（可切换右上角「默认 / 详细」查看过程说明与工具调用）" : ""}。</div></div>`;
         } else {
-          list.innerHTML = filtered.map((m) => buildMessageHtml(m, meta.threadId)).join("");
+          list.innerHTML = filtered.map((m) => buildMessageHtml(m, meta.threadId, meta)).join("");
           applyBubbleCollapse(list, meta.threadId);
           if (focusedExpandId) {
             for (const btn of list.querySelectorAll(".bubble-expand-btn")) {
@@ -683,6 +1130,7 @@
       state.lastListKey = listKey;
       state.renderedThreadId = meta.threadId;
       state.renderedMode = state.detailMode;
+      state.renderedMetaSig = nextMetaSig;
     }
 
     const liveModelSub = $("live-model-sub");
@@ -693,6 +1141,7 @@
     if (showLiveBox) {
       const wasHidden = liveBox.classList.contains("hidden");
       liveBox.classList.remove("hidden");
+      if (liveRole) liveRole.textContent = meta.isSubagent ? (meta.agentNickname || "子代理") : "Codex";
       if (wasHidden && wasSameThread) {
         liveJustAppeared = true;
         markRowEntering(liveBox, 0);
@@ -707,7 +1156,7 @@
       }
       liveDraft.innerHTML = nextDraft
         ? renderMarkdown(nextDraft)
-        : `<p style="color:var(--cs-fg-muted)">Codex 正在执行任务…</p>`;
+        : `<p style="color:var(--cs-fg-muted)">${meta.isSubagent ? "子代理正在执行任务…" : "Codex 正在执行任务…"}</p>`;
       state.liveVisible = true;
       state.lastLiveDraft = nextDraft;
       state.lastLiveDraftItemIds = Array.isArray(active.inFlightDraftItemIds) ? active.inFlightDraftItemIds : [];
@@ -720,13 +1169,11 @@
 
     if (state.stickToBottom) {
       if ((appendedNew || liveJustAppeared || liveDraftUpdated) && !prefersReducedMotion()) {
-        // Synchronize upward content push with the spring pop-in / streaming growth when pinned to bottom
         scheduleScrollToBottom(true);
       } else if (!state.autoScrolling) {
         scheduleScrollToBottom(false);
       }
     } else if (appendedNew || liveJustAppeared || liveDraftUpdated) {
-      // User is reading history above: never push scroll position, only ensure scroll-to-bottom pill stays accurate
       syncScrollBtn();
     }
   }
@@ -750,14 +1197,12 @@
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} (${apiUrl.pathname})`);
       const payload = await res.json();
-      // Discard out-of-order responses after rapid session switching or manual refresh
       if (mySeq !== state.reqSeq) return;
       if (payload.unchanged) return;
       state.etag = payload.etag || "";
       state.data = payload;
-      if (!state.selectedThreadId && payload.activeThreadId) {
-        state.selectedThreadId = payload.activeThreadId;
-      }
+      // Always sync selectedThreadId to resolved activeThreadId so vanished subagent IDs cannot hijack later
+      state.selectedThreadId = payload.activeThreadId || "";
       renderSessions(payload.sessions || [], payload.activeThreadId);
       renderActive(payload);
     } catch (err) {
@@ -794,90 +1239,240 @@
     try {
       localStorage.setItem("codex_panel_detail_mode", state.detailMode);
     } catch {}
-    if (state.data) renderActive(state.data);
+    if (state.data) {
+      renderSessions(state.sessions, state.data.activeThreadId);
+      renderActive(state.data);
+    }
   });
 
-  const sessionPicker = $("session-picker");
-  const sessionTrigger = $("session-trigger");
-  const sessionMenu = $("session-menu");
-
-  sessionTrigger.addEventListener("click", () => {
-    if (state.sessionMenuOpen) closeSessionMenu(false);
-    else openSessionMenu();
+  // Topbar drawer triggers (both title button and right-edge tree icon open the same right drawer)
+  $("session-trigger").addEventListener("click", () => {
+    if (isDrawerPinnedActive()) {
+      const id = resolveInitialTreeFocusNodeId();
+      if (id) focusTreeNodeById(id, true);
+      return;
+    }
+    if (state.drawerOpen) closeDrawer(false);
+    else openDrawer($("session-trigger"));
   });
 
-  sessionTrigger.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+  $("drawer-toggle-btn").addEventListener("click", () => {
+    if (isDrawerPinnedActive()) {
+      closeDrawer(true);
+    } else if (state.drawerOpen) {
+      closeDrawer(true);
+    } else {
+      openDrawer($("drawer-toggle-btn"));
+    }
+  });
+
+  $("parent-back-btn").addEventListener("click", () => {
+    if (state.activeParentThreadId) {
+      selectSession(state.activeParentThreadId, false);
+    }
+  });
+
+  $("drawer-backdrop").addEventListener("click", () => closeDrawer(true));
+  $("drawer-close-btn").addEventListener("click", () => closeDrawer(true));
+
+  $("drawer-pin-btn").addEventListener("click", () => {
+    if (!isWideViewport()) return;
+    state.drawerPinned = !state.drawerPinned;
+    state.drawerOpen = true;
+    try {
+      localStorage.setItem("codex_panel_drawer_pinned", state.drawerPinned ? "1" : "0");
+    } catch {}
+    syncDrawerChrome();
+  });
+
+  $("drawer-search-btn").addEventListener("click", () => {
+    state.searchOpen = !state.searchOpen;
+    if (!state.searchOpen && state.searchQuery) {
+      state.searchQuery = "";
+      $("tree-search").value = "";
+      renderSessions(state.sessions, state.data?.activeThreadId || "");
+    }
+    syncDrawerChrome();
+    if (state.searchOpen) $("tree-search").focus();
+  });
+
+  $("tree-search").addEventListener("input", (e) => {
+    state.searchQuery = e.target.value;
+    $("tree-search-clear").classList.toggle("hidden", !state.searchQuery);
+    renderSessions(state.sessions, state.data?.activeThreadId || "");
+  });
+
+  $("tree-search-clear").addEventListener("click", () => {
+    state.searchQuery = "";
+    $("tree-search").value = "";
+    $("tree-search-clear").classList.add("hidden");
+    renderSessions(state.sessions, state.data?.activeThreadId || "");
+    $("tree-search").focus();
+  });
+
+  function toggleProjectCollapse(projectKey) {
+    if (!projectKey) return;
+    const isCollapsed = state.collapsedProjects.has(projectKey);
+    if (isCollapsed) {
+      state.collapsedProjects.delete(projectKey);
+      state.userExpandedProjects.add(projectKey);
+    } else {
+      state.userExpandedProjects.delete(projectKey);
+      state.collapsedProjects.add(projectKey);
+    }
+    renderSessions(state.sessions, state.data?.activeThreadId || "");
+  }
+
+  function toggleBranchExpand(rootThreadId) {
+    if (!rootThreadId) return;
+    const root = state.sessions.find((s) => s.threadId === rootThreadId);
+    const subs = state.sessions.filter((s) => s.isSubagent && (s.rootParentThreadId || s.parentThreadId) === rootThreadId);
+    const activeId = state.data?.activeThreadId || "";
+    const currentlyExpanded = root ? isBranchExpanded(root, subs, activeId, false) : false;
+    if (currentlyExpanded) {
+      state.userExpandedBranches.delete(rootThreadId);
+      state.userCollapsedBranches.add(rootThreadId);
+    } else {
+      state.userCollapsedBranches.delete(rootThreadId);
+      state.userExpandedBranches.add(rootThreadId);
+    }
+    renderSessions(state.sessions, activeId);
+  }
+
+  const sessionTreeEl = $("session-tree");
+  sessionTreeEl.addEventListener("click", (e) => {
+    const branchBtn = e.target.closest("[data-toggle-branch]");
+    if (branchBtn) {
+      e.stopPropagation();
+      toggleBranchExpand(branchBtn.dataset.toggleBranch);
+      return;
+    }
+    const projBtn = e.target.closest("[data-toggle-project]");
+    if (projBtn) {
+      state.focusedTreeNodeId = projBtn.dataset.nodeId || "";
+      toggleProjectCollapse(projBtn.dataset.toggleProject);
+      return;
+    }
+    const selBtn = e.target.closest("[data-thread-id]");
+    if (selBtn) {
+      state.focusedTreeNodeId = selBtn.dataset.nodeId || "";
+      selectSession(selBtn.dataset.threadId, true);
+    }
+  });
+
+  // WAI-ARIA tree keyboard navigation
+  sessionTreeEl.addEventListener("keydown", (e) => {
+    const nodes = state.visibleTreeNodes;
+    if (!nodes.length) return;
+    const curNodeId = document.activeElement?.closest?.("[data-node-id]")?.dataset.nodeId || state.focusedTreeNodeId;
+    const idx = Math.max(0, nodes.findIndex((n) => n.nodeId === curNodeId));
+    const node = nodes[idx];
+    if (!node) return;
+
+    if (e.key === "ArrowDown") {
       e.preventDefault();
-      if (!state.sessionMenuOpen) {
-        const idx = e.key === "ArrowUp" ? state.sessions.length - 1 : 0;
-        openSessionMenu(state.selectedThreadId || state.sessions[idx]?.threadId || null);
+      focusTreeNodeById(nodes[Math.min(nodes.length - 1, idx + 1)].nodeId, true);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      focusTreeNodeById(nodes[Math.max(0, idx - 1)].nodeId, true);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      focusTreeNodeById(nodes[0].nodeId, true);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      focusTreeNodeById(nodes[nodes.length - 1].nodeId, true);
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (node.kind === "project") {
+        toggleProjectCollapse(node.projectKey);
+        focusTreeNodeById(node.nodeId, false);
+      } else if (node.threadId) {
+        selectSession(node.threadId, true);
+      }
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      if (node.kind === "project") {
+        if (!node.expanded) {
+          toggleProjectCollapse(node.projectKey);
+          focusTreeNodeById(node.nodeId, false);
+        } else if (idx + 1 < nodes.length && nodes[idx + 1].parentNodeId === node.nodeId) {
+          focusTreeNodeById(nodes[idx + 1].nodeId, true);
+        }
+      } else if (node.kind === "root" && node.hasChildren) {
+        if (!node.expanded) {
+          toggleBranchExpand(node.threadId);
+          focusTreeNodeById(node.nodeId, false);
+        } else if (idx + 1 < nodes.length && nodes[idx + 1].parentNodeId === node.nodeId) {
+          focusTreeNodeById(nodes[idx + 1].nodeId, true);
+        }
+      }
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (node.kind === "project" && node.expanded) {
+        toggleProjectCollapse(node.projectKey);
+        focusTreeNodeById(node.nodeId, false);
+      } else if (node.kind === "root" && node.hasChildren && node.expanded) {
+        toggleBranchExpand(node.threadId);
+        focusTreeNodeById(node.nodeId, false);
+      } else if (node.parentNodeId) {
+        focusTreeNodeById(node.parentNodeId, true);
       }
     }
   });
 
-  // Prevent pointerdown on options from pulling keyboard focus away from the listbox container
-  sessionMenu.addEventListener("pointerdown", (e) => {
-    if (e.target.closest(".session-opt")) {
-      e.preventDefault();
+  // Modal focus trap & Esc close inside right drawer
+  const sessionDrawerEl = $("session-drawer");
+  sessionDrawerEl.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.searchOpen && document.activeElement === $("tree-search") && state.searchQuery) {
+        e.preventDefault();
+        state.searchQuery = "";
+        $("tree-search").value = "";
+        $("tree-search-clear").classList.add("hidden");
+        renderSessions(state.sessions, state.data?.activeThreadId || "");
+        return;
+      }
+      if (!isDrawerPinnedActive() && state.drawerOpen) {
+        e.preventDefault();
+        closeDrawer(true);
+      }
+      return;
+    }
+    if (e.key === "Tab" && state.drawerOpen && !isDrawerPinnedActive()) {
+      const focusables = getDrawerFocusableEls();
+      if (!focusables.length) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !sessionDrawerEl.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !sessionDrawerEl.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
     }
   });
 
-  sessionMenu.addEventListener("click", (e) => {
-    const opt = e.target.closest(".session-opt");
-    if (!opt || !opt.dataset.threadId) return;
-    selectSession(opt.dataset.threadId);
-  });
-
-  sessionMenu.addEventListener("pointermove", (e) => {
-    const opt = e.target.closest(".session-opt");
-    if (!opt || !opt.dataset.threadId) return;
-    if (opt.dataset.threadId !== state.highlightedThreadId) {
-      state.highlightedThreadId = opt.dataset.threadId;
-      syncMenuHighlight(false);
+  // Handle viewport crossing 720px threshold smoothly with focus safety
+  window.addEventListener("resize", () => {
+    const nowWide = isWideViewport();
+    if (nowWide === state.lastWide) return;
+    const hadDrawerFocus = sessionDrawerEl.contains(document.activeElement);
+    const wasPinned = state.lastWide && state.drawerPinned;
+    state.lastWide = nowWide;
+    if (!nowWide && wasPinned) {
+      // Shrank below 720px while pinned -> close overlay gracefully instead of trapping screen
+      state.drawerOpen = false;
+      syncDrawerChrome();
+      if (hadDrawerFocus) {
+        $("drawer-toggle-btn")?.focus({ preventScroll: true });
+      }
+      return;
     }
-  });
-
-  sessionMenu.addEventListener("keydown", (e) => {
-    if (!state.sessionMenuOpen) return;
-    const len = state.sessions.length;
-    if (!len) return;
-    const curIdx = Math.max(0, state.sessions.findIndex((s) => s.threadId === state.highlightedThreadId));
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      state.highlightedThreadId = state.sessions[(curIdx + 1) % len].threadId;
-      syncMenuHighlight(true);
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      state.highlightedThreadId = state.sessions[(curIdx - 1 + len) % len].threadId;
-      syncMenuHighlight(true);
-    } else if (e.key === "Home") {
-      e.preventDefault();
-      state.highlightedThreadId = state.sessions[0].threadId;
-      syncMenuHighlight(true);
-    } else if (e.key === "End") {
-      e.preventDefault();
-      state.highlightedThreadId = state.sessions[len - 1].threadId;
-      syncMenuHighlight(true);
-    } else if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      selectSession(state.highlightedThreadId);
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      closeSessionMenu(true);
-    } else if (e.key === "Tab") {
-      closeSessionMenu(false);
+    syncDrawerChrome();
+    if (hadDrawerFocus && isDrawerVisible() && state.focusedTreeNodeId) {
+      focusTreeNodeById(state.focusedTreeNodeId, false);
     }
-  });
-
-  document.addEventListener("pointerdown", (e) => {
-    if (state.sessionMenuOpen && !sessionPicker.contains(e.target)) {
-      closeSessionMenu(false);
-    }
-  });
-
-  window.addEventListener("blur", () => {
-    if (state.sessionMenuOpen) closeSessionMenu(false);
   });
 
   $("refresh-btn").addEventListener("click", () => {
@@ -942,7 +1537,6 @@
       if (!state.autoScrolling) return;
       const target = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       const t = Math.min(1, (now - t0) / durationMs);
-      // Fast start, silky deceleration matching bubble pop-in rhythm (easeOutQuart)
       const eased = 1 - Math.pow(1 - t, 4);
       scroller.scrollTop = startTop + (target - startTop) * eased;
       if (t < 1) {
@@ -957,7 +1551,6 @@
     state.autoScrollRaf = requestAnimationFrame(step);
   }
 
-  // User manual scroll input immediately cancels any queued or in-flight auto push-up animation
   const onUserScrollInterrupt = () => {
     state.userScrollGen += 1;
     if (state.autoScrolling || state.pendingScrollRaf) {
@@ -969,7 +1562,8 @@
   scroller.addEventListener("touchstart", onUserScrollInterrupt, { passive: true });
   scroller.addEventListener("pointerdown", onUserScrollInterrupt, { passive: true });
   document.addEventListener("keydown", (e) => {
-    if (state.sessionMenuOpen) return;
+    if (state.drawerOpen && !isDrawerPinnedActive()) return;
+    if (sessionDrawerEl.contains(e.target)) return;
     if (e.key === " " && e.target instanceof HTMLElement && e.target.closest("button, summary, select, input, textarea")) {
       return;
     }
@@ -996,7 +1590,6 @@
   }
 
   function animateBubbleToggle(bubble, wrap, body, btn, nextExpanded) {
-    // Measure current visual height BEFORE clearing any in-flight animation styles so rapid reversal is seamless
     const startH = Math.round(wrap.getBoundingClientRect().height);
     const prevCancel = bubbleAnimCleanups.get(wrap);
     if (prevCancel) prevCancel();
@@ -1016,7 +1609,6 @@
     wrap.classList.add("is-animating");
     wrap.classList.toggle("is-collapsed", !nextExpanded);
     wrap.style.transitionDuration = `${dur}ms`;
-    // Force layout flush so the transition starts cleanly from startH
     void wrap.offsetHeight;
     wrap.style.maxHeight = `${targetH}px`;
 
@@ -1087,7 +1679,6 @@
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = 0;
-        if (state.sessionMenuOpen) updateSessionMenuMaxHeight();
         const wasSticking = state.stickToBottom;
         if (widthChanged && state.renderedThreadId) {
           applyBubbleCollapse(chatList, state.renderedThreadId);
@@ -1106,6 +1697,8 @@
     if (!document.hidden) poll(false);
     schedulePoll();
   });
+
+  syncDrawerChrome();
 
   (async () => {
     await poll(true);

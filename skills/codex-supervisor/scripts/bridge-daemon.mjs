@@ -10,6 +10,7 @@ import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
 import { createPanelAccess } from "./panel-access.mjs";
+import { createPreferences, openDesktop } from "../../../lib/preferences.mjs";
 import path from "node:path";
 import os from "node:os";
 import crypto from "node:crypto";
@@ -293,14 +294,16 @@ function logDaemon(msg) {
  * with ONLY current user SID + SYSTEM via .NET SecurityIdentifier (stripping
  * both inherited and stray explicit ACEs), verify by SID, then reset children.
  */
-function hardenStateDirPermissions() {
+function secureDirectory(dir) {
   if (process.platform !== "win32") {
-    validateAndCanonicalizePosixStatePath(STATE_DIR);
-    fs.chmodSync(STATE_DIR, 0o700);
-    fs.chmodSync(LOGS_DIR, 0o700);
+    const physical = validateAndCanonicalizePosixStatePath(dir);
+    fs.mkdirSync(physical, { recursive: true, mode: 0o700 });
+    fs.chmodSync(physical, 0o700);
     return;
   }
-  runWindowsAclScript("harden", STATE_DIR);
+  runWindowsAclScript("check_only", dir);
+  fs.mkdirSync(dir, { recursive: true });
+  runWindowsAclScript("harden", dir);
 }
 
 function isPidAlive(pid) {
@@ -526,7 +529,16 @@ if (!(await acquireStartupLock())) {
 }
 
 // Harden NTFS DACL ONLY after owning the startup lock, and BEFORE creating HOOKS_DIR or writing secrets
-hardenStateDirPermissions();
+if (process.platform === "win32") runWindowsAclScript("harden", STATE_DIR);
+else {
+  secureDirectory(STATE_DIR);
+  fs.chmodSync(LOGS_DIR, 0o700);
+}
+// New children inherit the already-checked private state directory's permissions.
+for (const name of ["bindings", "session-settings"]) {
+  fs.mkdirSync(path.join(STATE_DIR, name), { recursive: true, mode: 0o700 });
+}
+const preferences = createPreferences(STATE_DIR, secureDirectory, writeJsonAtomic, logDaemon);
 
 function initInstanceHooksDir() {
   fs.mkdirSync(HOOKS_DIR, { recursive: true, mode: 0o700 });
@@ -1322,6 +1334,9 @@ function getThreadState(threadId) {
       effort: null,
       activeTurnModel: null,
       activeTurnEffort: null,
+      activeTurnReportedModel: false,
+      activeTurnReportedEffort: false,
+      settingsRevision: 0,
       hasUnobservedActiveTurn: false,
       sandbox: null,
       approvalPolicy: null,
@@ -2436,6 +2451,8 @@ function ensureTurnStarted(st, turnId, { source = "notification", emitEvent = fa
   st.activeTurnId = turnId;
   st.activeTurnModel = st.model;
   st.activeTurnEffort = st.effort;
+  st.activeTurnReportedModel = false;
+  st.activeTurnReportedEffort = false;
   st.hasUnobservedActiveTurn = false;
   st.lastTurnId = turnId;
   st.status = "running";
@@ -2504,6 +2521,40 @@ function handleServerNotification(msg) {
     const st = getThreadState(threadId);
     const turnId = p.turn?.id || p.turnId || null;
     ensureTurnStarted(st, turnId, { source: "notification", emitEvent: true });
+    return;
+  }
+
+  if (method === "thread/settings/updated" && threadId) {
+    if (!p.threadSettings) return;
+    const st = getThreadState(threadId);
+    if (p.turnId && p.turnId !== st.activeTurnId) return;
+    const { model } = p.threadSettings;
+    const effort = p.threadSettings.effort === undefined && model && model !== st.model
+      ? null : p.threadSettings.effort;
+    if (model) st.model = model;
+    if (effort !== undefined) st.effort = effort;
+    st.settingsRevision++;
+    if (p.turnId) {
+      if (model) {
+        st.activeTurnModel = model;
+        st.activeTurnReportedModel = true;
+      }
+      if (effort !== undefined) {
+        st.activeTurnEffort = effort;
+        st.activeTurnReportedEffort = true;
+      }
+    }
+    appendThreadLog(st, { kind: "thread_settings", turnId: p.turnId, model, effort });
+    return;
+  }
+
+  if (method === "model/rerouted" && threadId) {
+    const st = threads.get(threadId);
+    if (p.turnId && p.turnId === st?.activeTurnId && p.toModel) {
+      st.activeTurnModel = p.toModel;
+      st.activeTurnReportedModel = true;
+      appendThreadLog(st, { kind: "model_rerouted", turnId: p.turnId, model: p.toModel });
+    }
     return;
   }
 
@@ -3363,24 +3414,155 @@ function resolveNextModelAndEffort(st, body) {
   return { model: nextModel, effort: nextEffort };
 }
 
-function commitAdmittedTurnModelAndEffort(st, turnId, admitted, snapshot, isSameTurnAppend = false) {
+function observeResumedStatus(st, response) {
+  const type = response.thread?.status?.type;
+  if (type) st.hasUnobservedActiveTurn = type === "active" && !st.activeTurnId;
+}
+
+function claimThreadOwner(st, reqConvId, claim) {
+  // Synchronous ownership claim/transfer critical section (NO await between checks and commit)
+  pruneExpiredBatchesAndNotifications();
+  if (reqConvId) {
+    if (!st.ownerConversationId) {
+      if (
+        st.status !== "running" &&
+        !st.hasUnobservedActiveTurn &&
+        st.waiters.size === 0 &&
+        !hasActiveBatchForThread(st.threadId)
+      ) {
+        st.ownerConversationId = reqConvId;
+        st.ownerGen = nextOwnerGen++;
+        resetWatchdogState(st, "cancelled");
+        setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
+        // Atomically migrate any live unowned requests/notifications to the new ownerGen
+        for (const r of pendingServerRequests.values()) {
+          if (r.threadId === st.threadId) {
+            r.ownerGen = st.ownerGen;
+            r.inboxRead = false;
+          }
+        }
+        for (const n of st.hookNotifications) {
+          n.ownerGen = st.ownerGen;
+          n.leaseBatchId = null;
+          n.leaseUntil = 0;
+        }
+        refreshConversationFlags(st.ownerConversationId);
+      } else if (claim) {
+        const err = new Error("Cannot claim unowned thread while it has an active turn, waiter, or in-flight batch.");
+        err.statusCode = 409;
+        throw err;
+      }
+    } else if (st.ownerConversationId !== reqConvId && claim) {
+      const reasons = [];
+      if (st.activeTurnId || st.hasUnobservedActiveTurn || st.status === "running" || st.status === "waiting_input") {
+        reasons.push(`status=${st.status}`);
+      }
+      if (listPendingRequests(st.threadId).length > 0) reasons.push("pending_requests");
+      if (st.hookNotifications.some((n) => n.ownerGen === st.ownerGen && !n.retired)) reasons.push("unacked_notifications");
+      if (st.overflowTotal > st.overflowAckedThrough) reasons.push("unreported_overflow");
+      if (hasActiveBatchForThread(st.threadId)) reasons.push("active_batch");
+      if (Array.from(st.waiters).some((w) => isEligibleWaiterBase(st, w))) reasons.push("active_owner_waiter");
+      if (reasons.length > 0) {
+        const err = new Error(`Cannot claim owned thread until it is clean (${reasons.join(", ")}).`);
+        err.statusCode = 409;
+        throw err;
+      }
+      const oldOwner = st.ownerConversationId;
+      st.ownerConversationId = reqConvId;
+      st.ownerGen = nextOwnerGen++;
+      resetWatchdogState(st, "cancelled");
+      st.hookNotifications = [];
+      st.overflowTotal = 0;
+      st.overflowAckedThrough = 0;
+      st.overflowUpdatedAtMs = 0;
+      setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
+      refreshConversationFlags(oldOwner);
+      refreshConversationFlags(st.ownerConversationId);
+    }
+  } else if (claim) {
+    const err = new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId).");
+    err.statusCode = 400;
+    throw err;
+  }
+}
+
+function withPreferredModel(body, selection, defaults = {}, inheritedModel) {
+  const preferredModel = selection.model || defaults.model;
+  const model = body.model || preferredModel;
+  const effort = body.effort || (body.model && (preferredModel || inheritedModel) && body.model !== (preferredModel || inheritedModel)
+    ? undefined : selection.effort || defaults.effort);
+  return { ...body, model, effort };
+}
+
+function currentPanelThread(scope) {
+  const bound = preferences.bound(scope.owner);
+  return scope.threadIds.includes(bound) ? bound : scope.anchor;
+}
+
+function rememberBinding(st) {
+  try {
+    preferences.bind(st.ownerConversationId, st.threadId);
+  } catch (err) {
+    logDaemon(`保存当前对话绑定失败：${err.message}`);
+  }
+}
+
+function sessionSelection(st, body) {
+  return st.ownerConversationId === normalizeConversationId(body.ownerConversationId)
+    ? preferences.selection(st.ownerConversationId, st.threadId) : {};
+}
+
+function consumeSelection(owner, threadId, selection) {
+  if (!Object.keys(selection).length) return;
+  const latest = preferences.selection(owner, threadId);
+  const clear = Object.fromEntries(Object.entries(selection)
+    .filter(([key, value]) => latest[key] === value).map(([key]) => [key, ""]));
+  if (!Object.keys(clear).length) return;
+  try {
+    preferences.saveSelection(owner, threadId, clear);
+  } catch (err) {
+    logDaemon(`清理已应用的会话设置失败：${err.message}`);
+  }
+}
+
+function maybeOpenDesktop(threadId) {
+  if (preferences.settings().openDesktop) openDesktop(threadId);
+}
+
+async function modelList(limit) {
+  const data = await rpcCall("model/list", { limit });
+  return (data.data || data.models || []).map(m => ({
+    id: m.id || m.model || m.slug,
+    displayName: m.displayName || m.id,
+    defaultReasoningEffort: m.defaultReasoningEffort || null,
+    supportedReasoningEfforts: (m.supportedReasoningEfforts || []).map(item => item.reasoningEffort),
+    isDefault: Boolean(m.isDefault),
+  }));
+}
+
+function commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx, isSameTurnAppend = false) {
   const committed =
     Boolean(turnId) &&
     (admitted || (st.completedTurnIds.has(turnId) && !st.supersededTurnIds.has(turnId) && st.lastTurnId === turnId));
-  if (!committed) return { committed: false, turnConfigApplied: false };
-  st.model = snapshot.model;
-  st.effort = snapshot.effort;
+  if (!committed) return { committed: false, turnConfigApplied: false, threadConfigApplied: false };
+  const { snapshot } = ctx;
+  const threadConfigApplied = st.settingsRevision === ctx.settingsRevision;
+  if (threadConfigApplied) {
+    st.model = snapshot.model;
+    st.effort = snapshot.effort;
+  }
   const turnConfigApplied = !isSameTurnAppend;
   if (turnConfigApplied && st.activeTurnId === turnId) {
-    st.activeTurnModel = snapshot.model;
-    st.activeTurnEffort = snapshot.effort;
+    if (!st.activeTurnReportedModel) st.activeTurnModel = snapshot.model;
+    if (!st.activeTurnReportedEffort) st.activeTurnEffort = snapshot.effort;
   }
-  return { committed: true, turnConfigApplied };
+  return { committed: true, turnConfigApplied, threadConfigApplied };
 }
 
 function prepareTurnStartContext(st, body, explicitSnapshot = null) {
   return {
     snapshot: explicitSnapshot || resolveNextModelAndEffort(st, body),
+    settingsRevision: st.settingsRevision,
     preActiveTurnId: st.activeTurnId,
     preWasBusy: Boolean(
       st.activeTurnId ||
@@ -3400,7 +3582,7 @@ function finalizeTurnStart(st, turnId, ctx) {
   const admitted = markTurnStartedIfNotFinished(st, turnId, ctx.expectedEpoch);
   const createdFreshByRpc = Boolean(admitted && !wasActiveBeforeMark && !wasKnownBeforeRpc);
   const confirmedNewTurn = !ctx.preWasBusy && (createdFreshByRpc || sawFreshTurnStartedNotif);
-  return commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx.snapshot, !confirmedNewTurn);
+  return commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx, !confirmedNewTurn);
 }
 
 function isNoActiveTurnError(err) {
@@ -4106,18 +4288,39 @@ async function handleApi(req, res) {
   }
 
   // The panel credential never authorizes the full bridge API.
-  if (url.pathname === "/panel/scope" && req.method === "POST") {
+  const panelRoute = url.pathname.slice("/panel/".length);
+  const panelFields = { scope: ["threadId"], settings: ["patch"], "session-settings": ["threadId", "patch"], models: [] };
+  if (url.pathname.startsWith("/panel/") && Object.hasOwn(panelFields, panelRoute) && req.method === "POST") {
     try {
       const body = await readJsonBody(req);
-      if (!auth.startsWith("Panel ") || Object.keys(body).some(key => key !== "threadId")) {
+      if (!auth.startsWith("Panel ") || Object.keys(body).some(key => !panelFields[panelRoute].includes(key))) {
         return jsonResponse(res, 403, { error: "没有这个会话的面板授权。" });
       }
-      const scope = panelAccess.scope(auth.slice(6), body.threadId);
+      const scope = panelAccess.scope(auth.slice(6), body.threadId === null && panelRoute === "session-settings" ? undefined : body.threadId);
+      const currentThreadId = currentPanelThread(scope);
+      if (panelRoute === "settings") {
+        const settings = body.patch === undefined ? preferences.settings() : preferences.saveSettings(body.patch);
+        return jsonResponse(res, 200, settings);
+      }
+      if (panelRoute === "models") {
+        const models = await modelList(100);
+        const { config } = await rpcCall("config/read", { includeLayers: false });
+        panelAccess.scope(auth.slice(6));
+        return jsonResponse(res, 200, { models, configuredModel: config.model, configuredEffort: config.model_reasoning_effort });
+      }
+      if (panelRoute === "session-settings") {
+        if (body.threadId !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
+        const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch);
+        return jsonResponse(res, 200, { selection });
+      }
       const live = scope.threadIds.flatMap(threadId => {
         const st = threads.get(threadId);
         return st ? [{ ...buildCompactSummary(st), pendingRequestsCount: listPendingRequests(threadId).length }] : [];
       });
-      return jsonResponse(res, 200, { threadId: scope.threadId, threadIds: scope.threadIds, live });
+      return jsonResponse(res, 200, {
+        threadId: scope.threadId, threadIds: scope.threadIds, live, currentThreadId,
+        selection: preferences.selection(scope.owner, currentThreadId), defaults: preferences.settings(),
+      });
     } catch (err) {
       return jsonResponse(res, err.statusCode || 500, { error: err.message });
     }
@@ -4146,14 +4349,7 @@ async function handleApi(req, res) {
     }
     if (url.pathname === "/models" && req.method === "GET") {
       const limit = Number(url.searchParams.get("limit") || 30);
-      const data = await rpcCall("model/list", { limit });
-      const items = (data.data || data.models || []).map((m) => ({
-        id: m.id || m.model || m.slug,
-        displayName: m.displayName || m.id,
-        defaultReasoningEffort: m.defaultReasoningEffort || null,
-        isDefault: Boolean(m.isDefault),
-      }));
-      return jsonResponse(res, 200, { models: items });
+      return jsonResponse(res, 200, { models: await modelList(limit) });
     }
 
     if (url.pathname === "/threads" && req.method === "GET") {
@@ -4173,7 +4369,10 @@ async function handleApi(req, res) {
     }
 
     if (url.pathname === "/start" && req.method === "POST") {
-      const body = await readJsonBody(req);
+      const requested = await readJsonBody(req);
+      const owner = normalizeConversationId(requested.ownerConversationId);
+      const selection = preferences.selection(owner, null);
+      const body = withPreferredModel(requested, selection, preferences.settings());
       const reqMode = validateMode(body.mode);
       const startParams = {
         dynamicTools: [SUPERVISOR_DYNAMIC_TOOL],
@@ -4183,6 +4382,7 @@ async function handleApi(req, res) {
       };
       if (body.cwd) startParams.cwd = body.cwd;
       if (body.model) startParams.model = body.model;
+      if (body.effort) startParams.config = { model_reasoning_effort: body.effort };
       if (body.sandbox) startParams.sandbox = body.sandbox;
       if (body.approvalPolicy) startParams.approvalPolicy = body.approvalPolicy;
       if (body.ephemeral !== undefined) startParams.ephemeral = Boolean(body.ephemeral);
@@ -4198,7 +4398,7 @@ async function handleApi(req, res) {
         st.cwd = thRes.cwd || thRes.thread?.cwd || body.cwd || null;
         st.model = thRes.model || body.model || null;
         const startRespEffort = extractResponseEffort(thRes);
-        st.effort = startRespEffort !== undefined ? startRespEffort : null;
+        st.effort = startRespEffort !== undefined ? startRespEffort : body.effort || null;
         st.sandbox = normalizeSandboxPolicy(thRes.sandbox) || body.sandbox || null;
         st.approvalPolicy = normalizeApprovalPolicy(thRes.approvalPolicy) || body.approvalPolicy || null;
 
@@ -4246,11 +4446,14 @@ async function handleApi(req, res) {
             effortExplicit: true,
             committed: commitInfo.committed,
             turnConfigApplied: commitInfo.turnConfigApplied,
+            threadConfigApplied: commitInfo.threadConfigApplied,
             mode: reqMode,
             prompt: body.prompt,
           });
         }
 
+        rememberBinding(st);
+        consumeSelection(owner, null, selection);
         return {
           instanceId: INSTANCE_ID,
           threadId,
@@ -4260,6 +4463,7 @@ async function handleApi(req, res) {
           logPath: st.logPath,
         };
       });
+      if (result.turnId) maybeOpenDesktop(result.threadId);
       return jsonResponse(res, 200, result);
     }
 
@@ -4273,13 +4477,29 @@ async function handleApi(req, res) {
       const reqConvId = normalizeConversationId(body.ownerConversationId);
 
       const out = await withThreadLock(body.threadId, async () => {
-        const params = { threadId: body.threadId, excludeTurns: true };
+        const st = getThreadState(body.threadId);
+        const base = { threadId: body.threadId, excludeTurns: true };
+        const params = { ...base };
         if (body.cwd) params.cwd = body.cwd;
         if (body.model) params.model = body.model;
         if (body.sandbox) params.sandbox = body.sandbox;
         if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
 
-        const resData = await rpcCall("thread/resume", params);
+        if (body.effort) params.config = { model_reasoning_effort: body.effort };
+
+        const configRequested = Object.keys(params).length > Object.keys(base).length;
+        let resData;
+        if (body.claimOwner) {
+          if (!reqConvId) claimThreadOwner(st, reqConvId, true);
+          if (st.ownerConversationId !== reqConvId) {
+            resData = await rpcCall("thread/resume", base);
+            observeResumedStatus(st, resData);
+            claimThreadOwner(st, reqConvId, true);
+          }
+        } else if ((configRequested || body.prompt) && st.ownerConversationId && st.ownerConversationId !== reqConvId) {
+          throw Object.assign(new Error("Only the owning conversation may resume this thread with overrides."), { statusCode: 403 });
+        }
+        if (!resData || configRequested) resData = await rpcCall("thread/resume", params);
         const effCwd = resData.cwd || resData.thread?.cwd || null;
         const effSandbox = normalizeSandboxPolicy(resData.sandbox);
         const effApproval = normalizeApprovalPolicy(resData.approvalPolicy);
@@ -4296,7 +4516,6 @@ async function handleApi(req, res) {
           mismatches.push(`cwd requested=${body.cwd} effective=${effCwd}`);
         }
 
-        const st = getThreadState(body.threadId);
         const prevModel = st.model;
         const nextModel = resData.model || st.model;
         const resumeRespEffort = extractResponseEffort(resData);
@@ -4310,12 +4529,7 @@ async function handleApi(req, res) {
         st.sandbox = effSandbox || st.sandbox;
         st.approvalPolicy = effApproval || st.approvalPolicy;
         st.name = resData.thread?.name || st.name;
-        const resumedStatusType = resData.thread?.status?.type || null;
-        if (resumedStatusType === "active" && !st.activeTurnId) {
-          st.hasUnobservedActiveTurn = true;
-        } else if (resumedStatusType && resumedStatusType !== "active") {
-          st.hasUnobservedActiveTurn = false;
-        }
+        observeResumedStatus(st, resData);
 
         if (mismatches.length > 0) {
           const err = new Error(`Resume constraint mismatch (upstream kept loaded thread settings): ${mismatches.join("; ")}`);
@@ -4323,69 +4537,8 @@ async function handleApi(req, res) {
           throw err;
         }
 
-        // Synchronous ownership claim/transfer critical section (NO await between checks and commit)
-        pruneExpiredBatchesAndNotifications();
-        if (reqConvId) {
-          if (!st.ownerConversationId) {
-            if (
-              st.status !== "running" &&
-              st.waiters.size === 0 &&
-              !hasActiveBatchForThread(st.threadId)
-            ) {
-              st.ownerConversationId = reqConvId;
-              st.ownerGen = nextOwnerGen++;
-              resetWatchdogState(st, "cancelled");
-              setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
-              // Atomically migrate any live unowned requests/notifications to the new ownerGen
-              for (const r of pendingServerRequests.values()) {
-                if (r.threadId === st.threadId) {
-                  r.ownerGen = st.ownerGen;
-                  r.inboxRead = false;
-                }
-              }
-              for (const n of st.hookNotifications) {
-                n.ownerGen = st.ownerGen;
-                n.leaseBatchId = null;
-                n.leaseUntil = 0;
-              }
-              refreshConversationFlags(st.ownerConversationId);
-            } else if (body.claimOwner) {
-              const err = new Error("Cannot claim unowned thread while it has an active turn, waiter, or in-flight batch.");
-              err.statusCode = 409;
-              throw err;
-            }
-          } else if (st.ownerConversationId !== reqConvId && body.claimOwner) {
-            const reasons = [];
-            if (st.activeTurnId || st.status === "running" || st.status === "waiting_input") {
-              reasons.push(`status=${st.status}`);
-            }
-            if (listPendingRequests(st.threadId).length > 0) reasons.push("pending_requests");
-            if (st.hookNotifications.some((n) => n.ownerGen === st.ownerGen && !n.retired)) reasons.push("unacked_notifications");
-            if (st.overflowTotal > st.overflowAckedThrough) reasons.push("unreported_overflow");
-            if (hasActiveBatchForThread(st.threadId)) reasons.push("active_batch");
-            if (Array.from(st.waiters).some((w) => isEligibleWaiterBase(st, w))) reasons.push("active_owner_waiter");
-            if (reasons.length > 0) {
-              const err = new Error(`Cannot claim owned thread until it is clean (${reasons.join(", ")}).`);
-              err.statusCode = 409;
-              throw err;
-            }
-            const oldOwner = st.ownerConversationId;
-            st.ownerConversationId = reqConvId;
-            st.ownerGen = nextOwnerGen++;
-            resetWatchdogState(st, "cancelled");
-            st.hookNotifications = [];
-            st.overflowTotal = 0;
-            st.overflowAckedThrough = 0;
-            st.overflowUpdatedAtMs = 0;
-            setThreadOwnerRecord(st.threadId, st.ownerConversationId, st.ownerGen);
-            refreshConversationFlags(oldOwner);
-            refreshConversationFlags(st.ownerConversationId);
-          }
-        } else if (body.claimOwner) {
-          const err = new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId).");
-          err.statusCode = 400;
-          throw err;
-        }
+        if (!body.claimOwner) claimThreadOwner(st, reqConvId, false);
+        if (st.ownerConversationId === reqConvId) rememberBinding(st);
 
         appendThreadLog(st, {
           kind: "thread_meta",
@@ -4419,6 +4572,7 @@ async function handleApi(req, res) {
             effortExplicit: true,
             committed: commitInfo.committed,
             turnConfigApplied: commitInfo.turnConfigApplied,
+            threadConfigApplied: commitInfo.threadConfigApplied,
             mode: reqMode,
             prompt: body.prompt,
           });
@@ -4446,6 +4600,7 @@ async function handleApi(req, res) {
       const params = { threadId: body.threadId, excludeTurns: true };
       if (body.cwd) params.cwd = body.cwd;
       if (body.model) params.model = body.model;
+      if (body.effort) params.config = { model_reasoning_effort: body.effort };
       if (body.sandbox) params.sandbox = body.sandbox;
       if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
       if (body.ephemeral !== undefined) params.ephemeral = Boolean(body.ephemeral);
@@ -4533,6 +4688,7 @@ async function handleApi(req, res) {
               effortExplicit: true,
               committed: commitInfo.committed,
               turnConfigApplied: commitInfo.turnConfigApplied,
+              threadConfigApplied: commitInfo.threadConfigApplied,
               mode: reqMode,
               prompt: body.prompt,
             });
@@ -4542,6 +4698,7 @@ async function handleApi(req, res) {
           }
         }
 
+        rememberBinding(st);
         return {
           instanceId: INSTANCE_ID,
           sourceThreadId: body.threadId,
@@ -4557,13 +4714,15 @@ async function handleApi(req, res) {
     }
 
     if (url.pathname === "/send" && req.method === "POST") {
-      const body = await readJsonBody(req);
-      if (!body.threadId || !body.prompt) {
+      const requested = await readJsonBody(req);
+      if (!requested.threadId || !requested.prompt) {
         return jsonResponse(res, 400, { error: "threadId and prompt required" });
       }
-      const reqMode = validateMode(body.mode);
-      const out = await withThreadLock(body.threadId, async () => {
-        const st = getThreadState(body.threadId);
+      const reqMode = validateMode(requested.mode);
+      const out = await withThreadLock(requested.threadId, async () => {
+        const st = getThreadState(requested.threadId);
+        const selection = sessionSelection(st, requested);
+        const body = withPreferredModel(requested, selection, {}, st.model);
         const cursorBefore = st.nextSeq - 1;
         const turnParams = {
           threadId: body.threadId,
@@ -4580,6 +4739,10 @@ async function handleApi(req, res) {
         const turnId = tRes.turn?.id || tRes.turnId || null;
         const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
         if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
+        if (commitInfo.committed) {
+          consumeSelection(st.ownerConversationId, st.threadId, selection);
+          if (st.ownerConversationId === normalizeConversationId(body.ownerConversationId)) rememberBinding(st);
+        }
         appendThreadLog(st, {
           kind: "supervisor_prompt",
           action: "send",
@@ -4589,6 +4752,7 @@ async function handleApi(req, res) {
           effortExplicit: true,
           committed: commitInfo.committed,
           turnConfigApplied: commitInfo.turnConfigApplied,
+          threadConfigApplied: commitInfo.threadConfigApplied,
           mode: reqMode,
           prompt: body.prompt,
         });
@@ -4600,6 +4764,7 @@ async function handleApi(req, res) {
           status: st.status,
         };
       });
+      if (out.turnId) maybeOpenDesktop(out.threadId);
       return jsonResponse(res, 200, out);
     }
 
@@ -4622,14 +4787,19 @@ async function handleApi(req, res) {
         if (!expectedTurnId) {
           if (body.fallbackSend && !explicitTurnId) {
             const cursorBefore = st.nextSeq - 1;
-            const turnCtx = prepareTurnStartContext(st, body, { model: st.model, effort: st.effort });
+            const selection = sessionSelection(st, body);
+            const next = withPreferredModel(body, selection, {}, st.model);
+            const turnCtx = prepareTurnStartContext(st, next);
             const tRes = await rpcCall("turn/start", {
               threadId: body.threadId,
               input: makeTextInput(body.prompt),
+              model: next.model,
+              effort: next.effort,
             });
             const turnId = tRes.turn?.id || tRes.turnId || null;
             const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
             if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
+            if (commitInfo.committed) consumeSelection(st.ownerConversationId, st.threadId, selection);
             appendThreadLog(st, {
               kind: "supervisor_prompt",
               action: "fallback_send",
@@ -4639,6 +4809,7 @@ async function handleApi(req, res) {
               effortExplicit: true,
               committed: commitInfo.committed,
               turnConfigApplied: commitInfo.turnConfigApplied,
+              threadConfigApplied: commitInfo.threadConfigApplied,
               prompt: body.prompt,
             });
             return {
@@ -4681,14 +4852,19 @@ async function handleApi(req, res) {
           // and the RPC error explicitly indicates no active turn (never on timeout or turn mismatch).
           if (body.fallbackSend && !explicitTurnId && !st.activeTurnId && isNoActiveTurnError(err)) {
             const fbCursorBefore = st.nextSeq - 1;
-            const turnCtx = prepareTurnStartContext(st, body, { model: st.model, effort: st.effort });
+            const selection = sessionSelection(st, body);
+            const next = withPreferredModel(body, selection, {}, st.model);
+            const turnCtx = prepareTurnStartContext(st, next);
             const tRes = await rpcCall("turn/start", {
               threadId: body.threadId,
               input: makeTextInput(body.prompt),
+              model: next.model,
+              effort: next.effort,
             });
             const turnId = tRes.turn?.id || tRes.turnId || null;
             const commitInfo = finalizeTurnStart(st, turnId, turnCtx);
             if (st.ownerConversationId) refreshConversationFlags(st.ownerConversationId);
+            if (commitInfo.committed) consumeSelection(st.ownerConversationId, st.threadId, selection);
             appendThreadLog(st, {
               kind: "supervisor_prompt",
               action: "fallback_send",
@@ -4698,6 +4874,7 @@ async function handleApi(req, res) {
               effortExplicit: true,
               committed: commitInfo.committed,
               turnConfigApplied: commitInfo.turnConfigApplied,
+              threadConfigApplied: commitInfo.threadConfigApplied,
               prompt: body.prompt,
             });
             return {
@@ -4712,6 +4889,7 @@ async function handleApi(req, res) {
           throw err;
         }
       });
+      if (out.turnId) maybeOpenDesktop(out.threadId);
       return jsonResponse(res, 200, out);
     }
 

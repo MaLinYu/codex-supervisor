@@ -12,11 +12,11 @@ export function createPanelAccess(owners, now = Date.now) {
   const key = randomBytes(32);
   const sign = payload => createHmac("sha256", key).update(payload).digest();
 
-  function issue(owner, threadId) {
+  function issue(owner, threadId = null) {
     const entry = owners.get(threadId);
-    if (!owner || typeof threadId !== "string" || !threadIdPattern.test(threadId) ||
-        entry?.ownerConversationId !== owner) throw forbidden();
-    const payload = Buffer.from(JSON.stringify([owner, threadId, entry.ownerGen, now() + lifetimeMs])).toString("base64url");
+    if (!owner || (threadId !== null && (typeof threadId !== "string" || !threadIdPattern.test(threadId) ||
+        entry?.ownerConversationId !== owner))) throw forbidden();
+    const payload = Buffer.from(JSON.stringify([owner, threadId, entry?.ownerGen ?? null, now() + lifetimeMs])).toString("base64url");
     return payload + "." + sign(payload).toString("base64url");
   }
 
@@ -26,11 +26,12 @@ export function createPanelAccess(owners, now = Date.now) {
     if (!timingSafeEqual(sign(payload), Buffer.from(signature, "base64url"))) throw forbidden();
     const [owner, anchor, ownerGen, expiresAt] = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
     const entry = owners.get(anchor);
-    if (now() >= expiresAt || entry?.ownerConversationId !== owner || entry.ownerGen !== ownerGen) throw forbidden();
+    if (now() >= expiresAt || (anchor !== null &&
+        (entry?.ownerConversationId !== owner || entry.ownerGen !== ownerGen))) throw forbidden();
 
     const threadId = requestedThread === undefined ? anchor : requestedThread;
-    if (typeof threadId !== "string" || !threadIdPattern.test(threadId) ||
-        owners.get(threadId)?.ownerConversationId !== owner) throw forbidden();
+    if (requestedThread !== undefined && (typeof threadId !== "string" || !threadIdPattern.test(threadId) ||
+        owners.get(threadId)?.ownerConversationId !== owner)) throw forbidden();
     const threadIds = [];
     for (const [id, record] of owners) {
       if (record.ownerConversationId === owner && threadIdPattern.test(id)) threadIds.push(id);

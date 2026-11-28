@@ -37,7 +37,7 @@
   - 自动复用本机 `~/.codex` 登录态、配置与历史记录，**无需打开 Codex Desktop App 即可工作**；
   - 若 Codex Desktop App 正占用某会话写锁，可使用 `fork` 无冲突分叉续聊。
 - **开箱即用 & 安全隔离**
-  - **0 外部 npm 依赖**，纯 Node.js 内置模块 + Antigravity 内置 `sidecar_sdk`；
+  - **0 外部 npm 依赖**，使用 Node.js 内置模块和随插件打包的 MCP Apps SDK；
   - 桥接服务仅监听 `127.0.0.1` 随机端口 + 随机 Bearer Token，运行态与日志统一落在 `~/.gemini/cache/codex-supervisor/`（Windows 自动收紧 NTFS DACL，macOS/Linux 为 `0o700` / `0o600`），不污染任何项目仓库；
   - 面板使用 Bridge 为当前对话签发的短期授权，只读取该对话拥有的监管会话。
 
@@ -93,7 +93,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 ### 快速上手
 
-派单后运行 `node $CTL panel <threadId>`，将返回的 `ticket` 交给 `open_thread` 工具，宿主会自动打开监管面板。侧栏菜单手动打开时，可在所属 Antigravity 对话申请授权。接管线程或重启 Bridge 后，由所属对话重新打开。
+派单后运行 `node $CTL panel <threadId>`，将返回的 `ticket` 交给 `open_thread` 工具，宿主会自动打开监管面板。派单前可在当前对话运行不带线程 ID 的 `node $CTL panel`，授权主页并设置下一轮选型。接管线程或重启 Bridge 后，由所属对话重新打开。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 
@@ -140,7 +140,7 @@ codex-supervisor/
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `panel <threadId>` | 在所属对话为监管面板签发授权 |
+| `panel [threadId]` | 在所属对话为监管面板签发授权 |
 | `models` / `threads` | 列出本地 Codex 可用模型、历史会话与默认配置 |
 | `start` / `send` | 新建会话并派发任务，或在原线程继续追问/返工（支持 `--model` / `--effort` / `--mode plan\|default` / `--sandbox` / `--approval`） |
 | `resume` / `fork` | 接管或无冲突分叉本地已有 Codex 会话（支持 `resume --claim` 对干净线程显式转移自动通知路由） |
@@ -176,7 +176,8 @@ codex-supervisor/
    - 桥接进程 `bridge-daemon.mjs` 会在空闲 **60 分钟后自动退出**；如果结束后想立刻切回 Codex Desktop App 编辑同一会话，可让 Antigravity 执行 `stop`（或运行 `codex-ctl.mjs stop`）立即释放线程写锁。
 
 6. **权限与模型默认行为**
-   - 未显式指定 `--model` 或 `--effort` 时，默认继承你本机 `~/.codex/config.toml` 的配置；
+   - 新建线程时优先使用显式参数，其次是主页的下一轮选型、设置页默认值与 Codex 本机配置。续聊时，无显式参数且无主页选型就沿用当前线程的设置。
+   - 设置页的全局默认值保存在 `~/.gemini/config/codex-supervisor/settings.json`。打开 Codex 桌面会话默认关闭。
    - 权限模式由 Antigravity 根据任务风险自动选择（可信仓库开发 / 需审批 / 只读审查），你也可以在对话中随时明确指定（例如「只读模式审查」「改文件前先让我审批」）。
 
 7. **如何自定义 `codex` 可执行文件路径？**
@@ -194,11 +195,11 @@ codex-supervisor/
 - **Zero-Polling Reactive Supervision + Activity-Aware Stall Watchdog + Hook Notifications**: A local `127.0.0.1` bridge daemon (`bridge-daemon.mjs`) holds the `codex app-server --stdio` session (verified against `codex-cli 0.169.1`) and wakes background `wait` calls only on milestones, requests, completion, errors, or genuine turn silence (default 10 min stall watchdog + 30 min per-request hard ceiling, eliminating spurious wakeups on healthy long runs; graceful fallback to 600s fixed wait on older daemons). Even when Antigravity is busy without an active `wait`, bundled `hooks.json` (`PreInvocation` and conditional `Stop` on clients emitting `NO_TOOL_CALL` + `continuationActive: false`) injects fixed-template reminders between tool turns — including deduplicated `turn_watchdog` inbox alerts when an owned running turn stalls or hits the 30 min no-contact ceiling — so Antigravity can safely inspect paginated untrusted Codex payloads (≤16 KiB/page, auto-ACK on complete CLI stdout) via `codex-ctl.mjs inbox` and arm `wait` before going idle.
 - **Native Bidirectional `message_supervisor` Tool**: Codex can proactively push non-blocking progress updates (`wait_for_reply: false`) or pause to ask the supervisor for decisions (`wait_for_reply: true`).
 - **Mid-Turn Steering (`turn/steer`), Approvals & Thread Forking**: Inject corrections while Codex is still working, handle command/patch/permission approvals explicitly, and `fork` Codex Desktop threads cleanly without writer-lock conflicts.
-- **Secure & Self-Contained**: Zero npm dependencies, loopback-only bridge with random Bearer token, owner-only state/logs under `~/.gemini/cache/codex-supervisor/` (NTFS DACL hardening on Windows, `0o700`/`0o600` on POSIX), and token-authenticated `POST` sidecar API.
+- **Secure & Self-Contained**: Zero npm dependencies, loopback-only bridge with random Bearer token, and owner-only state/logs under `~/.gemini/cache/codex-supervisor/` (NTFS DACL hardening on Windows, `0o700`/`0o600` on POSIX). The panel reads sessions within its signed conversation grant.
 
 ### Requirements
 
-- **Antigravity** with plugin & sidecar UI support
+- **Antigravity** with plugin and MCP Apps side-pane support
 - **Node.js >= 22**
 - Local **OpenAI Codex** installed and authenticated (Codex Desktop App or `codex` CLI on `PATH`, or `CODEX_BIN` env var)
 
@@ -227,9 +228,9 @@ Then open the live chat panel via the MCP Apps **`+`** button → **Codex Superv
 ### Notes & Troubleshooting
 
 - **Codex Desktop writer locks (`already has an active writer`)**: On Windows, once Codex Desktop App opens a thread during a run, it holds the file writer lock until the Desktop App exits. Use **`fork`** to branch the thread cleanly without closing Desktop App, or exit Desktop App before calling `resume`. New sessions do not require Codex Desktop App to be running.
-- **Why older Desktop threads aren't in the side-pane dropdown**: The panel only lists sessions supervised via this plugin (`~/.gemini/cache/codex-supervisor/logs/`). `resume` or `fork` any Desktop thread once to bring it into the panel.
+- **Why older Desktop threads aren't in the side-pane dropdown**: The panel only lists supervised sessions owned by the current conversation. Claim or fork a Desktop thread to bring it into the panel.
 - **`message_supervisor` availability**: Dynamic tools are registered on `thread/start`, so native `message_supervisor` pings/questions apply to newly started threads (resumed/forked threads still support full `send`, `steer`, `interrupt`, approvals, and live side-pane viewing).
-- **Panel missing or Hooks didn't activate after install/update**: Restart the **Antigravity** client once so `hooks.json`, the sidecar backend process, and webview cache initialize cleanly (toggling the plugin in-place may not re-register hooks or re-spawn sidecar processes on some Antigravity builds). If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish to switch to the v1.4.1 daemon.
+- **Panel missing or Hooks didn't activate after install/update**: Restart **Antigravity** so the hooks, MCP server, and webview reload. If an older daemon was running, run `codex-ctl.mjs stop` after current tasks finish.
 - **Releasing locks after supervision**: The bridge daemon auto-exits after 60 minutes of idle time, or run `codex-ctl.mjs stop` to release thread locks immediately.
 
 ---

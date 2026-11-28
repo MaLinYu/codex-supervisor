@@ -285,6 +285,8 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
   let hasExplicitEffortMeta = false;
   let hasPromptRecords = false;
   let lastModelSub = formatModelSub(meta.model, null);
+  const reportedTurns = new Map();
+  let lastConfiguredTurn;
 
   for (const rec of records) {
     if (rec.kind === "thread_meta") {
@@ -308,6 +310,17 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
       if (currentModel) {
         lastModelSub = formatModelSub(currentModel, currentEffort);
       }
+    } else if (rec.kind === "thread_settings" || rec.kind === "model_rerouted") {
+      if (rec.kind === "thread_settings") {
+        if (rec.model) currentModel = meta.model = rec.model;
+        if ("effort" in rec) currentEffort = meta.effort = rec.effort;
+      }
+      if (rec.turnId) {
+        const reported = reportedTurns.get(rec.turnId) || {};
+        if (rec.model) reported.model = rec.model;
+        if ("effort" in rec) reported.effort = rec.effort;
+        reportedTurns.set(rec.turnId, reported);
+      }
     } else if (rec.kind === "supervisor_prompt") {
       hasPromptRecords = true;
       // Rejected/missing-turnId requests are still shown as user messages in Pass 2,
@@ -328,15 +341,18 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
       } else {
         effEffort = currentEffort;
       }
-      currentModel = effModel;
-      currentEffort = effEffort || null;
-      if (effModel) meta.model = effModel;
-      meta.effort = currentEffort;
+      if (rec.threadConfigApplied !== false) {
+        currentModel = effModel;
+        currentEffort = effEffort || null;
+        if (effModel) meta.model = effModel;
+        meta.effort = currentEffort;
+      }
       const subStr = formatModelSub(effModel, effEffort);
       if (rec.turnConfigApplied !== false) {
         if (subStr) lastModelSub = subStr;
         if (rec.turnId && !turnModelSub.has(rec.turnId)) {
-          turnModelSub.set(rec.turnId, subStr);
+          turnModelSub.set(rec.turnId, { model: effModel, effort: effEffort });
+          lastConfiguredTurn = rec.turnId;
         }
       }
     }
@@ -353,9 +369,13 @@ function parseThreadLogDisk(filePath, st, threadId, titleHint, dbFallback) {
 
   // Never attribute unmapped/unknown turns in prompted logs to the latest turn's model/effort
   const resolveModelSub = (turnId) => {
-    if (turnId && turnModelSub.has(turnId)) return turnModelSub.get(turnId);
+    if (turnId && (turnModelSub.has(turnId) || reportedTurns.has(turnId))) {
+      const choice = { ...turnModelSub.get(turnId), ...reportedTurns.get(turnId) };
+      return formatModelSub(choice.model, choice.effort);
+    }
     return promptlessFallbackSub;
   };
+  if (lastConfiguredTurn) lastModelSub = resolveModelSub(lastConfiguredTurn);
   const joinSub = (...parts) => parts.filter(Boolean).join(" · ") || null;
 
   // Pass 2: render timeline messages using the pre-built turn index
@@ -836,6 +856,13 @@ export function readPanelState(scope, previousEtag) {
   const sessionSig = sessions
     .map((s) => `${s.threadId}:${s.status}:${s.size}:${s.name}:${s.cwd || ""}:${s.model || ""}:${s.effort || ""}:${s.lastModelSub || ""}:${s.sandbox || ""}:${s.visibleCount}`)
     .join(",");
+  const current = sessions.find(session => session.threadId === scope.currentThreadId) || null;
+  const home = {
+    current,
+    recent: sessions.filter(session => session.threadId !== scope.currentThreadId).slice(0, 5),
+    selection: scope.selection,
+    defaults: scope.defaults,
+  };
   const draftSig = active?.inFlightDraft || "";
   const etag = createHash("sha256").update(JSON.stringify([
     sessionSig,
@@ -847,6 +874,9 @@ export function readPanelState(scope, previousEtag) {
     draftSig,
     active?.inFlightDraftItemIds,
     active?.meta?.mtimeMs,
+    scope.currentThreadId,
+    scope.selection,
+    scope.defaults,
   ])).digest("hex");
 
   if (previousEtag === etag) {
@@ -859,5 +889,6 @@ export function readPanelState(scope, previousEtag) {
     sessions,
     activeThreadId: activeId,
     active,
+    home,
   };
 }

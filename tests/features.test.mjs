@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPanelAccess } from "../skills/codex-supervisor/scripts/panel-access.mjs";
+import { readUsage } from "../lib/usage.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "supervisor-panel-test-"));
@@ -81,7 +82,9 @@ test("an old response cannot render after a view reset", async () => {
   vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), context);
   const panel = context.startPanel((_, args, signal) => new Promise(resolve => pending.push({ args, signal, resolve })));
   panel.reset("old");
+  document.getElementById("usage-periods").textContent = "Old usage";
   panel.reset("new");
+  assert.equal(document.getElementById("usage-periods").textContent, "");
   assert.equal(pending[0].signal.aborted, true);
   assert.equal(pending[1].args.threadId, undefined);
   assert.equal(pending[1].args.etag, undefined);
@@ -309,4 +312,52 @@ test("session settings cannot be redirected outside the private state directory"
   fs.symlinkSync(outside, selectionDir, process.platform === "win32" ? "junction" : "dir");
   assert.equal((await tool("save_session", { ticket, threadId, patch: { model: "denied" } })).isError, true);
   assert.deepEqual(fs.readdirSync(outside), []);
+}));
+
+test("usage uses cumulative deltas and resets its baseline and dedup at thread_meta", async () => {
+  const day = new Date(2026, 10, 28, 12);
+  const yesterday = new Date(2026, 10, 27, 12);
+  const count = (inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens) =>
+    ({ inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, totalTokens: inputTokens + outputTokens });
+  const record = (turnId, total, last, ts = day) => ({ kind: "token_usage", turnId, tokenUsage: { total, last }, ts });
+  const completed = row => ({ kind: "event:turn_completed", turnId: row.turnId, ts: row.ts, data: { tokenUsage: { tokenUsage: row.tokenUsage } } });
+  const first = count(80, 60, 20, 5);
+  const second = count(240, 120, 60, 12);
+  const initial = record("turn-a", first, first, yesterday);
+  const later = record("turn-a", second, count(8, 2, 2, 1));
+  const restarted = record("turn-a", second, count(8, 4, 2, 1));
+  const oldFormat = completed(record("turn-b", count(280, 140, 70, 13), count(8, 1, 2, 1)));
+  const regressed = record("turn-c", count(20, 2, 5, 0), count(4, 1, 1, 0));
+  const firstFile = path.join(temp, "usage-deltas.jsonl");
+  fs.writeFileSync(firstFile, [
+    { kind: "thread_meta", action: "start" }, initial, later, completed(later), initial,
+    { kind: "thread_meta", action: "resume" }, restarted, oldFormat, regressed, regressed,
+  ].map(row => JSON.stringify(row)).join("\n") + '\n{"tokenUsage":');
+  const stats = await readUsage([firstFile], day);
+  assert.equal(stats.periods[0].totalTokens, 265);
+  assert.equal(stats.periods[1].totalTokens, 365);
+  assert.equal(stats.periods[3].totalTokens, 365);
+  assert.equal(stats.periods[3].inputTokens, 292);
+  assert.equal(stats.periods[3].cachedInputTokens, 145);
+  assert.equal(stats.periods[3].outputTokens, 73);
+  assert.equal(stats.periods[3].reasoningOutputTokens, 14);
+  assert.equal(stats.periods[3].hitRate, 145 / 292);
+  assert.equal(stats.periods[3].partial, 2);
+  assert.deepEqual(Object.keys(stats.days).sort(), ["2026-11-27", "2026-11-28"]);
+  assert.equal((await readUsage([], day)).periods[0].hitRate, null);
+});
+
+test("the MCP usage tool includes live and completed snapshots once and only for the granted threads", () => withBridge(async cli => {
+  const record = cli("a", "start", "--prompt", "mock_usage");
+  const { ticket } = cli("a", "panel", record.threadId);
+  cli("b", "start", "--prompt", "mock_usage");
+  const stats = await result("read_usage", { ticket });
+  assert.equal(stats.periods[0].totalTokens, 2_750_000);
+  assert.equal(stats.periods[0].hitRate, 0.65);
+  assert.equal(stats.periods[0].reasoningOutputTokens, 150_000);
+  const types = fs.readFileSync(record.logPath, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line).kind);
+  assert.equal(types.filter(type => type === "token_usage").length, 2);
+  assert.ok(types.includes("event:turn_completed"));
+  assert.equal((await tool("read_usage", { ticket, threadId: "th-2" })).isError, true);
+  assert.equal((await tool("read_usage", {})).isError, true);
 }));

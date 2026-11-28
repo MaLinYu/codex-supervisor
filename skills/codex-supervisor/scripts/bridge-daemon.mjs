@@ -2840,6 +2840,9 @@ function handleServerNotification(msg) {
     if (!p.turnId || p.turnId === st.activeTurnId) {
       st.turnTokenUsage = p;
     }
+    if (isCurrentTurnNotification(st, p.turnId) && p.tokenUsage?.total) {
+      appendThreadLog(st, { kind: "token_usage", turnId: p.turnId, tokenUsage: p.tokenUsage });
+    }
     return;
   }
 

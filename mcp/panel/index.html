@@ -4,11 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Codex Supervisor</title>
-  <script src="/preload.js"></script>
-  <link rel="stylesheet" href="./styles.css?v=1.5.0-1">
+  <style><!-- STYLES --></style>
 </head>
 <body>
   <div class="shell">
+    <div id="panel-notice" class="empty-state" role="status">请在所属对话授权后打开监管面板。</div>
+    <div id="thread" hidden>
     <div id="panel-shell" class="panel-shell">
       <!-- Primary Chat Column -->
       <div id="chat-column" class="chat-column">
@@ -96,7 +97,7 @@
         </main>
 
         <!-- Positioned inside chat-column so pinned right drawer never overlaps it -->
-        <button type="button" id="scroll-bottom-btn" class="scroll-btn hidden" title="回到最新消息">↓ 最新消息</button>
+        <button type="button" id="scroll-bottom-btn" class="scroll-btn hidden" title="回到最新消息"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v10m-4-4 4 4 4-4"/></svg> 最新消息</button>
       </div>
 
       <!-- Narrow-viewport backdrop -->
@@ -143,15 +144,16 @@
               autocomplete="off"
               aria-label="过滤项目、会话或子代理"
             />
-            <button type="button" id="tree-search-clear" class="tree-search-clear hidden" title="清空搜索" aria-label="清空搜索">×</button>
+            <button type="button" id="tree-search-clear" class="tree-search-clear hidden" title="清空搜索" aria-label="清空搜索"><svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg></button>
           </div>
         </div>
 
         <div id="session-tree" class="session-tree" role="tree" aria-label="项目与会话树"></div>
       </aside>
     </div>
+    </div>
   </div>
 
-  <script src="./app.js?v=1.5.0-1"></script>
+  <script><!-- SCRIPTS --></script>
 </body>
 </html>

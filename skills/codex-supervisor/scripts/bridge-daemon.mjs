@@ -6,6 +6,7 @@
  * Zero external dependencies (Node.js >= 20 built-ins only).
  */
 
+import { createPanelAccess } from "./panel-access.mjs";
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
@@ -670,6 +671,7 @@ const threads = new Map(); // threadId -> ThreadState
 const threadOwners = new Map(); // threadId -> { ownerConversationId, ownerGen } (preserved across idle eviction)
 const threadRoutingGen = new Map(); // threadId -> monotonic routing generation bumped on revocation
 const threadIdentities = new Map(); // threadId -> lightweight identity preserved across eviction
+const panelAccess = createPanelAccess(threadOwners, threadIdentities);
 const evictedThreadMeta = new Map(); // threadId -> { nextSeq, evictedBefore, startedTurnIds, completedTurnIds, supersededTurnIds, lastTurnId, status, updatedAt, updatedAtIso, cwd, model, effort, name }
 const coldEvictedThreads = new Map(); // threadId -> { minNextSeq, startedTurnIds, completedTurnIds, supersededTurnIds }
 const admissionDroppedLifecycle = new Map(); // threadId -> tsMs (preserved across whole-bucket eviction/TTL)
@@ -5680,6 +5682,26 @@ async function handleApi(req, res) {
     }
   }
 
+  if (url.pathname === "/panel/scope" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      if (!auth.startsWith("Panel ") || Object.keys(body).length > 0) {
+        return jsonResponse(res, 403, { error: "没有这个会话的面板授权。" });
+      }
+      const scope = panelAccess.scope(auth.slice(6));
+      const roots = new Set(scope.threadIds);
+      const inScope = st => roots.has(st.threadId) ||
+        (st.isSubagent && roots.has(st.rootParentThreadId));
+      const liveStatus = {
+        threads: Array.from(threads.values()).filter(inScope).map(st => buildCompactSummary(st)),
+        pendingRequests: listPendingRequests().filter(request => roots.has(request.threadId)),
+      };
+      return jsonResponse(res, 200, { threadId: scope.threadId, threadIds: scope.threadIds, liveStatus });
+    } catch (err) {
+      return jsonResponse(res, err.statusCode || 500, { error: err.message });
+    }
+  }
+
   if (auth !== `Bearer ${authToken}`) {
     return jsonResponse(res, 401, { error: "Unauthorized" });
   }
@@ -5765,6 +5787,12 @@ async function handleApi(req, res) {
   }
 
   try {
+    if (url.pathname === "/panel/grant" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      const ticket = panelAccess.issue(normalizeConversationId(body.ownerConversationId), body.threadId);
+      return jsonResponse(res, 200, { ticket });
+    }
+
     if (url.pathname === "/inbox" && req.method === "POST") {
       const body = await readJsonBody(req);
       return jsonResponse(res, 200, handleInboxRead(body));

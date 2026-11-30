@@ -1,12 +1,5 @@
-/**
- * Codex Supervisor Sidecar Panel Frontend.
- * Polls /api/state with ETag caching, syncs Antigravity theme, renders
- * human-friendly left/right chat bubbles, and provides a V3 minimal
- * 3-level Session Tree (Project -> Main Session -> Subagent) inside a
- * right-side slide-out drawer (overlay < 720px, pinnable dual-pane >= 720px).
- */
-(() => {
-  const POLL_MS = 1400;
+// Render the chat and its right-side session tree.
+function chatRenderer(selectThread, refresh) {
   const WIDE_BREAKPOINT_PX = 720;
   const COLLAPSE_MAX_PX = 260;
   const COLLAPSE_TRIGGER_PX = COLLAPSE_MAX_PX + 56; // Avoid folding bubbles that only overflow by 1-2 lines
@@ -31,17 +24,14 @@
   } catch {}
 
   const state = {
-    etag: "",
     selectedThreadId: "",
     detailMode: initialMode, // "minimal" | "default" | "detailed"
     data: null,
-    timer: null,
     stickToBottom: true,
     autoScrolling: false,
     autoScrollRaf: 0,
     pendingScrollRaf: 0,
     userScrollGen: 0,
-    reqSeq: 0,
     lastListKey: "",
     renderedThreadId: "",
     renderedMode: "",
@@ -70,50 +60,6 @@
   };
 
   const bubbleAnimCleanups = new WeakMap();
-
-  function showDiagError(msg) {
-    const text = String(msg || "未知错误");
-    const trigTitle = $("session-trigger-title");
-    const trigCount = $("session-trigger-count");
-    if (trigTitle && !state.data) {
-      trigTitle.textContent = `错误: ${text.slice(0, 60)}`;
-      if (trigCount) trigCount.classList.add("hidden");
-    }
-    const empty = $("empty-state");
-    if (empty && !state.data) {
-      empty.classList.remove("hidden");
-      const t = empty.querySelector(".empty-title");
-      const d = empty.querySelector(".empty-desc");
-      if (t) t.textContent = "加载会话失败";
-      if (d) d.textContent = text;
-    }
-  }
-
-  window.addEventListener("error", (e) => showDiagError(`JS Error: ${e.message || e.error}`));
-  window.addEventListener("unhandledrejection", (e) => showDiagError(`Promise Error: ${e.reason?.message || e.reason}`));
-
-  // ---------- Host Theme Sync ----------
-  function syncScheme() {
-    const probe = document.createElement("span");
-    probe.style.cssText = "position:absolute;visibility:hidden;color:var(--background, #f6f7f9)";
-    document.documentElement.appendChild(probe);
-    const c = getComputedStyle(probe).color;
-    probe.remove();
-    const nums = (c.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length < 3) return;
-    const scale = c.startsWith("color(") ? 1 : 255;
-    const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const theme = lum < 0.5 ? "dark" : "light";
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
-    }
-  }
-  syncScheme();
-  new MutationObserver(syncScheme).observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["style"],
-  });
 
   // ---------- Safe Markdown Rendering ----------
   const esc = (s) =>
@@ -259,7 +205,7 @@
   }
 
   function isDrawerPinnedActive() {
-    return isWideViewport() && state.drawerPinned;
+    return Boolean(state.data) && isWideViewport() && state.drawerPinned;
   }
 
   function isDrawerVisible() {
@@ -452,9 +398,8 @@
     }
     cancelAutoScroll();
     state.selectedThreadId = threadId;
-    state.etag = "";
     state.stickToBottom = true;
-    poll(true);
+    selectThread(threadId);
   }
 
   // ---------- Build & Render V3 3-Level Session Tree ----------
@@ -562,7 +507,12 @@
       document.activeElement instanceof HTMLElement && treeEl.contains(document.activeElement);
     if (!sessions.length) {
       trigTitle.textContent = "暂无会话";
-      if (trigCount) trigCount.classList.add("hidden");
+      trigTitle.title = "";
+      if (trigCount) {
+        trigCount.textContent = "";
+        trigCount.classList.add("hidden");
+      }
+      if (parentBackBtn) parentBackBtn.title = "";
       if (subBadge) subBadge.classList.add("hidden");
       if (parentBackWrap) parentBackWrap.classList.add("hidden");
       state.activeParentThreadId = "";
@@ -993,6 +943,9 @@
       list.innerHTML = "";
       empty.classList.remove("hidden");
       liveBox.classList.add("hidden");
+      liveRole.textContent = "Codex";
+      liveDraft.replaceChildren();
+      $("live-model-sub").textContent = "";
       state.lastListKey = "";
       state.renderedThreadId = "";
       state.renderedMode = "";
@@ -1176,48 +1129,6 @@
     } else if (appendedNew || liveJustAppeared || liveDraftUpdated) {
       syncScrollBtn();
     }
-  }
-
-  // ---------- Polling ----------
-  async function poll(force = false) {
-    const mySeq = ++state.reqSeq;
-    const reqThreadId = state.selectedThreadId;
-    const reqEtag = force ? "" : state.etag;
-
-    try {
-      const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
-      const apiUrl = new URL("api/state", window.location.href);
-      const res = await f(apiUrl.pathname, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          threadId: reqThreadId || undefined,
-          etag: reqEtag || undefined,
-        }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status} (${apiUrl.pathname})`);
-      const payload = await res.json();
-      if (mySeq !== state.reqSeq) return;
-      if (payload.unchanged) return;
-      state.etag = payload.etag || "";
-      state.data = payload;
-      // Always sync selectedThreadId to resolved activeThreadId so vanished subagent IDs cannot hijack later
-      state.selectedThreadId = payload.activeThreadId || "";
-      renderSessions(payload.sessions || [], payload.activeThreadId);
-      renderActive(payload);
-    } catch (err) {
-      if (mySeq !== state.reqSeq) return;
-      showDiagError(err?.message || err);
-    }
-  }
-
-  function schedulePoll() {
-    clearTimeout(state.timer);
-    const delay = document.hidden ? 6000 : POLL_MS;
-    state.timer = setTimeout(async () => {
-      await poll(false);
-      schedulePoll();
-    }, delay);
   }
 
   // ---------- Events ----------
@@ -1475,10 +1386,7 @@
     }
   });
 
-  $("refresh-btn").addEventListener("click", () => {
-    state.etag = "";
-    poll(true);
-  });
+  $("refresh-btn").addEventListener("click", refresh);
 
   const scroller = $("chat-scroll");
   const scrollBtn = $("scroll-bottom-btn");
@@ -1693,15 +1601,20 @@
     ro.observe(scroller);
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) poll(false);
-    schedulePoll();
-  });
-
   syncDrawerChrome();
 
-  (async () => {
-    await poll(true);
-    schedulePoll();
-  })();
-})();
+  return (payload, reset = false) => {
+    state.data = reset ? null : payload;
+    state.selectedThreadId = payload.activeThreadId || "";
+    if (reset) {
+      state.drawerOpen = state.searchOpen = false;
+      state.lastDrawerOpener = null;
+      state.searchQuery = $("tree-search").value = "";
+      for (const keys of [state.collapsedProjects, state.userExpandedProjects, state.userExpandedBranches,
+        state.userCollapsedBranches, state.openDetails, state.expandedBubbles]) keys.clear();
+    }
+    syncDrawerChrome();
+    renderSessions(payload.sessions, payload.activeThreadId);
+    renderActive(payload);
+  };
+}

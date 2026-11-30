@@ -65,6 +65,7 @@ rl.on("line", (line) => {
     const tid = `th-${threadSeq++}`;
     threadMeta.set(tid, {
       id: tid,
+      source: "cli",
       cwd: params.cwd || process.cwd(),
       model: params.model || "mock-model",
       sandbox: params.sandbox || "workspace-write",
@@ -83,6 +84,7 @@ rl.on("line", (line) => {
   if (method === "thread/resume") {
     const m = threadMeta.get(params.threadId) || {
       id: params.threadId,
+      source: "cli",
       cwd: params.cwd || process.cwd(),
       model: params.model || "mock-model",
       sandbox: params.sandbox || "workspace-write",
@@ -98,6 +100,7 @@ rl.on("line", (line) => {
     const src = threadMeta.get(params.threadId) || {};
     const m = {
       id: tid,
+      source: "cli",
       cwd: params.cwd || src.cwd || process.cwd(),
       model: params.model || src.model || "mock-model",
       sandbox: params.sandbox || src.sandbox || "workspace-write",
@@ -198,6 +201,20 @@ rl.on("line", (line) => {
         send({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
       }, delayMs);
     };
+
+    if (promptText === "mock_panel_child") {
+      const threadId = tid + "-child";
+      const source = { subAgent: { thread_spawn: {
+        parent_thread_id: tid, depth: 1, agent_path: "/root/review", agent_nickname: "Review",
+      } } };
+      send({ jsonrpc: "2.0", method: "thread/started", params: { thread: { id: threadId, source, cwd: threadMeta.get(tid).cwd } } });
+      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId + "-child" } } });
+      send({ jsonrpc: "2.0", method: "item/completed", params: {
+        threadId, turnId: turnId + "-child",
+        item: { id: "child-result", type: "agentMessage", phase: "commentary", text: "Child timeline for " + tid },
+      } });
+      return complete("Child admitted");
+    }
 
     if (promptText.startsWith("stay_running")) {
       return;

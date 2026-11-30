@@ -1,18 +1,8 @@
-/**
- * Codex Supervisor Sidecar Panel Backend.
- * Read-only HTTP server using Antigravity's built-in SidecarApp SDK.
- * Reads persisted JSONL logs from ~/.gemini/cache/codex-supervisor/logs/,
- * enriches titles from ~/.codex/session_index.jsonl and metadata from
- * ~/.codex/state_5.sqlite (per-column PRAGMA fallback + lock backoff),
- * and merges live status from the running bridge daemon at zero LLM token cost.
- */
-
+// Read-only indexes and timelines for the supervisor panel.
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   cleanPathPrefix,
   formatSubagentLabels,
@@ -20,8 +10,6 @@ import {
   parseSessionSource,
 } from "../../skills/codex-supervisor/scripts/session-source.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const NO_STORE = { "Cache-Control": "no-store" };
 const MAX_ROOT_SESSIONS = 40;
 const SQLITE_BATCH_SIZE = 100;
 const MAX_SUBAGENT_DEPTH = 8;
@@ -30,9 +18,7 @@ function getRuntimePaths() {
   const stateDir = process.env.CODEX_BRIDGE_STATE_DIR || path.join(os.homedir(), ".gemini", "cache", "codex-supervisor");
   const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
   return {
-    stateDir,
     logsDir: path.join(stateDir, "logs"),
-    stateFile: path.join(stateDir, "daemon.json"),
     sessionIndex: path.join(codexHome, "session_index.jsonl"),
     stateDb: process.env.CODEX_STATE_DB || path.join(codexHome, "state_5.sqlite"),
   };
@@ -187,11 +173,6 @@ export function getCodexDbMetaMap(
   }
 }
 
-const STATIC = {
-  "/styles.css": ["styles.css", "text/css; charset=utf-8"],
-  "/app.js": ["app.js", "application/javascript; charset=utf-8"],
-};
-
 // ---------- Session Title Index (cached by path + mtime + size) ----------
 let indexCache = { path: "", mtimeMs: 0, size: 0, titles: new Map() };
 function getSessionTitleMap(sessionIndexPath = getRuntimePaths().sessionIndex) {
@@ -221,70 +202,6 @@ function getSessionTitleMap(sessionIndexPath = getRuntimePaths().sessionIndex) {
     }
     return indexCache.titles;
   }
-}
-
-// ---------- Live Daemon Status (non-blocking, bounded full lifecycle) ----------
-function fetchLiveDaemonStatus(stateFile = getRuntimePaths().stateFile) {
-  return new Promise((resolve) => {
-    let state;
-    try {
-      if (!fs.existsSync(stateFile)) return resolve(null);
-      state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-    } catch {
-      return resolve(null);
-    }
-    const validPort = Number.isInteger(state?.port) && state.port > 0 && state.port <= 65535;
-    const validToken = typeof state?.token === "string" && state.token.length > 0;
-    if (!validPort || !validToken) return resolve(null);
-
-    let settled = false;
-    let req;
-    const done = (val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(deadline);
-      resolve(val);
-    };
-    const deadline = setTimeout(() => {
-      try {
-        req?.destroy();
-      } catch {}
-      done(null);
-    }, 500);
-
-    try {
-      req = http.request(
-        {
-          host: "127.0.0.1",
-          port: state.port,
-          method: "GET",
-          path: "/status",
-          headers: { Authorization: `Bearer ${state.token}` },
-        },
-        (res) => {
-          const chunks = [];
-          res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
-          res.on("aborted", () => done(null));
-          res.on("error", () => done(null));
-          res.on("close", () => {
-            if (!res.complete) done(null);
-          });
-          res.on("end", () => {
-            if (res.statusCode !== 200) return done(null);
-            try {
-              done(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-            } catch {
-              done(null);
-            }
-          });
-        }
-      );
-      req.on("error", () => done(null));
-      req.end();
-    } catch {
-      done(null);
-    }
-  });
 }
 
 // ---------- Human-friendly Log Parser ----------
@@ -1180,8 +1097,8 @@ function listLogFiles(logsDir = getRuntimePaths().logsDir) {
     if (!name.endsWith(".jsonl")) continue;
     const full = path.join(logsDir, name);
     try {
-      const st = fs.statSync(full);
-      if (st.size === 0) continue;
+      const st = fs.lstatSync(full);
+      if (!st.isFile() || st.size === 0) continue;
       out.push({ threadId: name.slice(0, -6), filePath: full, st, mtimeMs: st.mtimeMs, size: st.size });
     } catch {}
   }
@@ -1212,7 +1129,8 @@ export function resetCachesForTest() {
 export async function buildPanelState(data = {}, opts = {}) {
   const paths = getRuntimePaths();
   const requestedThread = typeof data.threadId === "string" ? data.threadId.trim() : "";
-  const liveStatus = "liveStatusOverride" in opts ? opts.liveStatusOverride : await fetchLiveDaemonStatus(paths.stateFile);
+  const liveStatus = opts.liveStatusOverride;
+  const allowedRoots = opts.rootIds && new Set(opts.rootIds);
 
   const liveMap = new Map();
   if (liveStatus && Array.isArray(liveStatus.threads)) {
@@ -1279,6 +1197,10 @@ export async function buildPanelState(data = {}, opts = {}) {
       classification = "subagent";
     } else if (light?.logClassification === "ignored") {
       classification = "ignored";
+    } else if (allowedRoots && light?.logClassification === "root") {
+      // A stale SQLite source cannot give a logged root another session's ownership.
+      classification = "root";
+      rootVerified = true;
     } else if (
       light?.logClassification === "subagent" ||
       light?.logClassification === "unattached_subagent" ||
@@ -1302,7 +1224,8 @@ export async function buildPanelState(data = {}, opts = {}) {
       classification = "holdback";
     }
 
-    if (classification === "ignored" || classification === "holdback") {
+    if (classification === "ignored" || classification === "holdback" ||
+        (allowedRoots && classification === "root" && !allowedRoots.has(tid))) {
       rejectedAncestors.add(tid);
       continue;
     }
@@ -1588,11 +1511,15 @@ export async function buildPanelState(data = {}, opts = {}) {
     }
   }
 
+  if (allowedRoots && requestedThread && !emittedById.has(requestedThread)) {
+    throw Object.assign(new Error("没有这个会话的面板授权。"), { statusCode: 403 });
+  }
+
   // Step 4: Choose activeThreadId (never auto-hijack focus to a subagent unless explicitly requested!)
   let activeId = null;
   if (requestedThread && emittedById.has(requestedThread)) {
     activeId = requestedThread;
-  } else {
+  } else if (!allowedRoots) {
     const topRoots = selectedRoots.map((e) => e.root);
     topRoots.sort((a, b) => {
       const aAct = isStatusActive(a.status) ? 1 : 0;
@@ -1741,38 +1668,4 @@ export async function buildPanelState(data = {}, opts = {}) {
     activeThreadId: activeId,
     active,
   };
-}
-
-// ---------- Sidecar HTTP Server ----------
-if (!process.env.CODEX_PANEL_NO_RUN) {
-  const fallbackSdk = pathToFileURL(
-    path.join(os.homedir(), ".gemini", "antigravity", "lib", "node_modules", "sidecar_sdk", "index.mjs")
-  ).href;
-  const { SidecarApp, Response } = await import("sidecar_sdk").catch(() => import(fallbackSdk));
-
-  const app = new SidecarApp();
-
-  app.page("/", () =>
-    new Response(fs.readFileSync(path.join(__dirname, "index.html"), "utf8"), {
-      contentType: "text/html; charset=utf-8",
-      headers: NO_STORE,
-    })
-  );
-
-  for (const [route, [file, contentType]] of Object.entries(STATIC)) {
-    app.api(
-      route,
-      () =>
-        new Response(fs.readFileSync(path.join(__dirname, file), "utf8"), {
-          contentType,
-          headers: NO_STORE,
-        }),
-      "GET"
-    );
-  }
-
-  // Use POST so SidecarApp's X-Sidecar-Token validation is strictly enforced on session data
-  app.api("/api/state", async (data) => buildPanelState(data || {}), "POST");
-
-  app.run();
 }

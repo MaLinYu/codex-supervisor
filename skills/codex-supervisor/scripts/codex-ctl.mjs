@@ -26,6 +26,7 @@ const BOOL_FLAGS = new Set(["ephemeral", "stdin", "fallback-send", "force", "hel
 
 const ALLOWED_FLAGS = {
   health: new Set([]),
+  panel: new Set([]),
   models: new Set(["limit"]),
   threads: new Set(["limit", "cwd"]),
   start: new Set(["cwd", "model", "sandbox", "approval", "effort", "mode", "name", "ephemeral", "prompt", "prompt-file", "stdin"]),
@@ -414,6 +415,7 @@ function usage() {
 
 Commands:
   health                                  Check bridge daemon health
+  panel <threadId>                        Grant the panel access from the owning conversation
   models [--limit N]                      List available Codex models
   threads [--limit N] [--cwd DIR]         List recent Codex threads
   start [--cwd DIR] [--model M] [--sandbox danger-full-access|workspace-write|read-only]
@@ -457,6 +459,9 @@ async function main() {
   }
   if (cmd === "models" || cmd === "threads" || cmd === "history" || cmd === "inbox") {
     limit = parseIntFlag("limit", flags.limit, 1, 200);
+  }
+  if (cmd === "panel" && (!positional[1] || !OWNER_CONV_ID)) {
+    throw new Error("panel requires <threadId> and ANTIGRAVITY_CONVERSATION_ID");
   }
   if (cmd === "inbox" && positional[1] === "ack") {
     if (!positional[2]) throw new Error("inbox ack requires <batchId>");
@@ -574,6 +579,12 @@ async function main() {
   if (cmd === "health") {
     const res = await httpRequestJson(state.port, "GET", "/health", { timeoutMs: 5000 });
     console.log(JSON.stringify(res.data, null, 2));
+    return;
+  }
+
+  if (cmd === "panel") {
+    const result = await api(state, "POST", "/panel/grant", { threadId: positional[1], ownerConversationId: OWNER_CONV_ID });
+    console.log(JSON.stringify(result));
     return;
   }
 

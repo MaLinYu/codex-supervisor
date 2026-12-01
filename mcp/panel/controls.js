@@ -120,7 +120,7 @@ function panelControls(invoke, selectThread, refresh) {
       changingModel ? { model: input.value } : { effort: input.value };
     if (changingModel) {
       const selection = session ? home.selection : home.defaults;
-      const fallback = session && home.defaults.model ? home.defaults.model : catalog.configuredModel;
+      const fallback = session ? home.current?.model || home.defaults.model || catalog.configuredModel : catalog.configuredModel;
       if (selection.effort && !efforts(input.value || fallback).includes(selection.effort)) patch.effort = "";
     }
     const threadId = home.current?.threadId ?? null;

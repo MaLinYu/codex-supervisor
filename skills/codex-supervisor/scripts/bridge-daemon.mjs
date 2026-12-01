@@ -5046,6 +5046,20 @@ async function modelList(limit) {
   }));
 }
 
+async function panelEffortCheck() {
+  const models = await modelList(100);
+  const { config } = await rpcCall("config/read", { includeLayers: false });
+  return ({ model: modelId, effort }) => {
+    if (!effort) return;
+    const selected = modelId || config.model;
+    const model = models.find(item => selected ? item.id === selected : item.isDefault);
+    const options = model ? [model] : models;
+    if (!options.some(item => item.supportedReasoningEfforts.includes(effort))) {
+      throw Object.assign(new Error("模型不支持该思考强度。"), { statusCode: 400 });
+    }
+  };
+}
+
 function commitAdmittedTurnModelAndEffort(st, turnId, admitted, ctx, isSameTurnAppend = false) {
   const committed =
     Boolean(turnId) &&
@@ -5804,8 +5818,15 @@ async function handleApi(req, res) {
       }
       const scope = panelAccess.scope(auth.slice(6));
       const currentThreadId = currentPanelThread(scope);
+      const validateSelection = body.patch?.effort !== "" &&
+        (body.patch?.model !== undefined || body.patch?.effort !== undefined);
       if (panelRoute === "settings") {
-        const settings = body.patch === undefined ? preferences.settings() : preferences.saveSettings(body.patch);
+        if (body.patch === undefined) return jsonResponse(res, 200, preferences.settings());
+        const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
+        const settings = await preferences.saveSettings(body.patch, value => {
+          panelAccess.scope(auth.slice(6));
+          validateEffort?.(value);
+        });
         return jsonResponse(res, 200, settings);
       }
       if (panelRoute === "models") {
@@ -5816,7 +5837,16 @@ async function handleApi(req, res) {
       }
       if (panelRoute === "session-settings") {
         if (body.threadId !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
-        const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch);
+        const validateEffort = validateSelection ? await panelEffortCheck() : undefined;
+        if (validateEffort) {
+          const latest = panelAccess.scope(auth.slice(6));
+          if (currentPanelThread(latest) !== currentThreadId) return jsonResponse(res, 403, { error: "当前会话已切换，请刷新后重试。" });
+        }
+        const selection = preferences.saveSelection(scope.owner, currentThreadId, body.patch, ({ model, effort }) => {
+          if (!validateEffort || !effort) return;
+          validateEffort({ effort, model: model || threads.get(currentThreadId)?.model ||
+            threadIdentities.get(currentThreadId)?.model || preferences.settings().model });
+        });
         return jsonResponse(res, 200, { selection });
       }
       const roots = new Set(scope.threadIds);
@@ -6128,27 +6158,39 @@ async function handleApi(req, res) {
         const wasAlreadyManagedRoot = lockIdentBefore?.kind === "managed_root";
         // R4 P0 #1: Distinguish verified roots from provisional source-less roots so a second /resume never permanently verifies without positive top-level evidence
         const wasAlreadyVerifiedRoot = wasAlreadyManagedRoot && lockIdentBefore.sourceVerified !== false;
-        const reservedBuf = !wasAlreadyManagedRoot ? getOrCreatePendingBuffer(body.threadId, { forResume: true }) : null;
-        if (reservedBuf) reservedBuf.reservedByResume = true;
-
-        const base = { threadId: body.threadId, excludeTurns: true };
-        const params = { ...base };
-        if (body.cwd) params.cwd = body.cwd;
-        if (body.model) params.model = body.model;
-        if (body.sandbox) params.sandbox = body.sandbox;
-        if (body.approvalPolicy) params.approvalPolicy = body.approvalPolicy;
-        if (body.effort) params.config = { model_reasoning_effort: body.effort };
-        const configRequested = Object.keys(params).length > Object.keys(base).length;
-        const deferConfig = configRequested && (body.claimOwner || !wasAlreadyVerifiedRoot);
+        const overrides = {};
+        if (body.cwd) overrides.cwd = body.cwd;
+        if (body.model) overrides.model = body.model;
+        if (body.sandbox) overrides.sandbox = body.sandbox;
+        if (body.approvalPolicy) overrides.approvalPolicy = body.approvalPolicy;
+        if (body.effort) overrides.config = { model_reasoning_effort: body.effort };
+        const configRequested = Object.keys(overrides).length > 0;
         const existingOwner = threadOwners.get(body.threadId)?.ownerConversationId;
+        if (body.claimOwner && !reqConvId) {
+          throw Object.assign(new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId)."), { statusCode: 400 });
+        }
         if (!body.claimOwner && existingOwner && existingOwner !== reqConvId && (configRequested || body.prompt)) {
           throw Object.assign(new Error("Only the owning conversation may resume this thread with overrides."), { statusCode: 403 });
         }
 
+        const reservedBuf = !wasAlreadyManagedRoot ? getOrCreatePendingBuffer(body.threadId, { forResume: true }) : null;
+        if (reservedBuf) reservedBuf.reservedByResume = true;
         activeAdmissionOps += 1;
+        let readSource = { kind: "unknown", rawKind: null };
         let resData;
         try {
-          resData = await rpcCall("thread/resume", deferConfig ? base : params);
+          const claiming = body.claimOwner && existingOwner !== reqConvId;
+          if (configRequested && (!wasAlreadyVerifiedRoot || claiming)) {
+            // thread/read keeps the thread unloaded, so the first resume can still apply overrides.
+            const read = await rpcCall("thread/read", { threadId: body.threadId, includeTurns: false }, 5000);
+            readSource = parseSessionSource(read.thread.source);
+            if (read.thread.id !== body.threadId || isSubagentOrIgnoredKind(threadIdentities.get(body.threadId)?.kind) ||
+                (!wasAlreadyVerifiedRoot && readSource.kind !== "top_level")) {
+              throw Object.assign(new Error("Resume overrides require confirmed top-level source identity."), { statusCode: 409 });
+            }
+            if (claiming) resumeOwnerAction(read);
+          }
+          resData = await rpcCall("thread/resume", { threadId: body.threadId, excludeTurns: true, ...overrides });
         } catch (err) {
           if (reservedBuf) {
             reservedBuf.reservedByResume = false;
@@ -6179,12 +6221,11 @@ async function handleApi(req, res) {
 
         const respSource = parseSessionSource(resData.thread?.source ?? resData.source);
         let bufSource = pendingThreadBuffers.get(body.threadId)?.sourceHint || null;
-        let readSource = { kind: "unknown", rawKind: null };
 
         // R3 P0 #1 + R4 P0 #1 + R4 P1 #2:
         // Probe thread/read whenever root is NOT yet verified and source is still unknown.
         // Only fall back on explicit unsupported-method RPC error; propagate transport/timeout/teardown errors!
-        if (!wasAlreadyVerifiedRoot && respSource.kind === "unknown" && (!bufSource || bufSource.kind === "unknown")) {
+        if (!wasAlreadyVerifiedRoot && readSource.kind === "unknown" && respSource.kind === "unknown" && (!bufSource || bufSource.kind === "unknown")) {
           if (reservedBuf) reservedBuf.reservedByResume = true;
           activeAdmissionOps += 1;
           try {
@@ -6311,7 +6352,7 @@ async function handleApi(req, res) {
           };
         }
 
-        function constraintMismatches({ cwd: effCwd, sandbox: effSandbox, approvalPolicy: effApproval }) {
+        function constraintMismatches({ cwd: effCwd, sandbox: effSandbox, approvalPolicy: effApproval, model, effort }) {
           const mismatches = [];
           if (body.sandbox && effSandbox && normalizeSandboxPolicy(body.sandbox) !== effSandbox) {
             mismatches.push(`sandbox requested=${body.sandbox} effective=${effSandbox}`);
@@ -6322,11 +6363,18 @@ async function handleApi(req, res) {
           if (body.cwd && effCwd && normalizeCwd(body.cwd) !== normalizeCwd(effCwd)) {
             mismatches.push(`cwd requested=${body.cwd} effective=${effCwd}`);
           }
+          // With a prompt, turn/start applies these two choices directly.
+          if (!body.prompt && body.model && body.model !== model) {
+            mismatches.push(`model requested=${body.model} effective=${model}`);
+          }
+          if (!body.prompt && body.effort && body.effort !== effort) {
+            mismatches.push(`effort requested=${body.effort} effective=${effort}`);
+          }
           return mismatches;
         }
 
         const effective = resumeSettings(resData);
-        const mismatches = deferConfig ? [] : constraintMismatches(effective);
+        const mismatches = constraintMismatches(effective);
         if (mismatches.length > 0) {
           if (!wasAlreadyManagedRoot) {
             discardPendingBuffer(body.threadId, "resume_constraint_mismatch");
@@ -6336,19 +6384,8 @@ async function handleApi(req, res) {
           throw err;
         }
 
-        // 2. Side-effect-free activity view combining existing state, upstream snapshot, and buffered early events
-        const existingSt = threads.get(body.threadId) || null;
-        const existingOwnerRec = threadOwners.get(body.threadId) || null;
-        const currentOwnerId = existingSt ? existingSt.ownerConversationId : (existingOwnerRec?.ownerConversationId ?? null);
-        const currentOwnerGen = existingSt ? existingSt.ownerGen : (existingOwnerRec?.ownerGen ?? 0);
-        const activityView = computeBufferedActivityView(body.threadId, resData, existingSt);
-
         // R5 P0: Unverified provisional roots stay strictly observation-only — NEVER bind owner or send prompts!
         if (!sourceVerified) {
-          if (configRequested) {
-            if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_provisional_config_rejected");
-            throw Object.assign(new Error("Resume overrides require confirmed top-level source identity."), { statusCode: 409 });
-          }
           if (body.prompt) {
             if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_provisional_prompt_rejected");
             const err = new Error(
@@ -6367,10 +6404,13 @@ async function handleApi(req, res) {
           }
         }
 
-        // 3. Synchronous ownership claim/transfer checks BEFORE mutating state or replaying buffer
-        pruneExpiredBatchesAndNotifications();
-        let ownerAction = "none"; // "none" | "adopt_unowned" | "transfer_owned"
-        if (sourceVerified && reqConvId) {
+        function resumeOwnerAction(response) {
+          pruneExpiredBatchesAndNotifications();
+          const existingSt = threads.get(body.threadId);
+          const owner = threadOwners.get(body.threadId);
+          const currentOwnerId = existingSt ? existingSt.ownerConversationId : owner?.ownerConversationId;
+          const currentOwnerGen = existingSt ? existingSt.ownerGen : owner?.ownerGen;
+          const activityView = computeBufferedActivityView(body.threadId, response, existingSt);
           if (!currentOwnerId) {
             const hasWaiters = existingSt ? existingSt.waiters.size > 0 : false;
             const hasBatch = hasActiveBatchForThread(body.threadId);
@@ -6381,9 +6421,8 @@ async function handleApi(req, res) {
               !activityView.indeterminate &&
               !hasWaiters &&
               !hasBatch;
-            if (canAdopt) {
-              ownerAction = "adopt_unowned";
-            } else if (body.claimOwner) {
+            if (canAdopt) return "adopt_unowned";
+            if (body.claimOwner) {
               if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_claim_busy");
               const err = new Error("Cannot claim unowned thread while it has an active turn, waiter, or in-flight batch.");
               err.statusCode = 409;
@@ -6404,15 +6443,13 @@ async function handleApi(req, res) {
               err.statusCode = 409;
               throw err;
             }
-            ownerAction = "transfer_owned";
+            return "transfer_owned";
           }
-        } else if (body.claimOwner) {
-          if (!wasAlreadyManagedRoot) discardPendingBuffer(body.threadId, "resume_claim_no_conv");
-          const err = new Error("resume --claim requires ANTIGRAVITY_CONVERSATION_ID (ownerConversationId).");
-          err.statusCode = 400;
-          throw err;
+          return "none";
         }
 
+        const existingSt = threads.get(body.threadId);
+        const ownerAction = sourceVerified && reqConvId ? resumeOwnerAction(resData) : "none";
         // 4. Commit managed_root identity, metadata, and owner synchronously
         commitManagedRootIdentity(body.threadId, {
           sourceVerified,
@@ -6424,16 +6461,13 @@ async function handleApi(req, res) {
           approvalPolicy: effective.approvalPolicy || existingSt?.approvalPolicy || null,
         });
         const st = getThreadState(body.threadId, { recoverCold: true });
-        function applySettings(settings) {
-          const previousModel = st.model;
-          st.cwd = settings.cwd || st.cwd;
-          st.model = settings.model || st.model;
-          if (settings.effort !== undefined) st.effort = settings.effort;
-          else if (st.model !== previousModel) st.effort = null;
-          st.sandbox = settings.sandbox || st.sandbox;
-          st.approvalPolicy = settings.approvalPolicy || st.approvalPolicy;
-        }
-        applySettings(effective);
+        const previousModel = st.model;
+        st.cwd = effective.cwd || st.cwd;
+        st.model = effective.model || st.model;
+        if (effective.effort !== undefined) st.effort = effective.effort;
+        else if (st.model !== previousModel) st.effort = null;
+        st.sandbox = effective.sandbox || st.sandbox;
+        st.approvalPolicy = effective.approvalPolicy || st.approvalPolicy;
         st.name = resData.thread?.name || st.name;
         const resumedStatusType = resData.thread?.status?.type || null;
         if (resumedStatusType === "active" && !st.activeTurnId) {
@@ -6493,27 +6527,6 @@ async function handleApi(req, res) {
         // 6. Replay pending buffer synchronously and unlock any waiting child subagents
         replayPendingBuffer(body.threadId, st, { upstreamStatusType: resumedStatusType });
         tryResolvePendingSubagents();
-
-        // Apply deferred overrides after the verified root and ownership commit.
-        if (deferConfig) {
-          const generation = getThreadRoutingGen(body.threadId);
-          assertRoutingGenUnchanged(body.threadId, generation, "resume_config");
-          const configured = await rpcCall("thread/resume", params);
-          assertRoutingGenUnchanged(body.threadId, generation, "resume_config");
-          const configuredId = configured.thread?.id || configured.threadId || body.threadId;
-          if (configuredId !== body.threadId || threads.get(body.threadId) !== st) {
-            throw Object.assign(new Error("Thread changed during resume configuration."), { statusCode: 409 });
-          }
-          const settings = resumeSettings(configured);
-          const mismatches = constraintMismatches(settings);
-          if (mismatches.length > 0) {
-            throw Object.assign(new Error("Resume constraint mismatch: " + mismatches.join(", ")), { statusCode: 409 });
-          }
-          applySettings(settings);
-          syncIdentityMetadata(st);
-          appendThreadLog(st, { kind: "thread_settings", model: st.model, effort: st.effort,
-            cwd: st.cwd, sandbox: st.sandbox, approvalPolicy: st.approvalPolicy });
-        }
 
         let turnId = null;
         if (body.prompt) {

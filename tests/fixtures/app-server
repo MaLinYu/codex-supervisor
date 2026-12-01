@@ -7,6 +7,11 @@ let threadSeq = 1;
 let turnSeq = 1;
 let serverRpcId = 1000;
 const threadMeta = new Map();
+const savedThreads = new Map(["cold-root", "cold-child"].map(id => [id, {
+  id, source: id === "cold-root" ? "cli" : { subAgent: { thread_spawn: { parent_thread_id: "cold-root" } } },
+  cwd: process.cwd(), model: "old-model", reasoningEffort: "low",
+  sandbox: "workspace-write", approvalPolicy: "on-request", name: id,
+}]));
 const lastTurnByThread = new Map();
 const pendingFromClient = new Map();
 const REPLIES_LOG = process.env.MOCK_REPLIES_LOG || "";
@@ -64,11 +69,13 @@ rl.on("line", (line) => {
     return send({ jsonrpc: "2.0", id, result: { models: [
       { id: "mock-model", isDefault: true, supportedReasoningEfforts },
       { id: "second-model", supportedReasoningEfforts },
+      { id: "gpt-6.2-sol", supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "max" }] },
+      { id: "gpt-6.2-astra", supportedReasoningEfforts: [...supportedReasoningEfforts, { reasoningEffort: "ultra" }] },
     ] } });
   }
 
   if (method === "config/read") {
-    return send({ jsonrpc: "2.0", id, result: { config: { model: "mock-model", model_reasoning_effort: "medium" } } });
+    return send({ jsonrpc: "2.0", id, result: { config: { model: null, model_reasoning_effort: "medium" } } });
   }
 
   if (method === "thread/start") {
@@ -92,17 +99,25 @@ rl.on("line", (line) => {
     return send({ jsonrpc: "2.0", id, result: { ok: true } });
   }
 
+  if (method === "thread/read") {
+    const thread = threadMeta.get(params.threadId) || savedThreads.get(params.threadId);
+    if (thread) return send({ jsonrpc: "2.0", id, result: { thread } });
+  }
+
   if (method === "thread/resume") {
-    const m = threadMeta.get(params.threadId) || {
+    const loaded = threadMeta.get(params.threadId);
+    if (loaded) return send({ jsonrpc: "2.0", id, result: { thread: loaded, ...loaded } });
+    const saved = savedThreads.get(params.threadId);
+    const m = {
+      ...saved,
       id: params.threadId,
-      source: "cli",
-      cwd: params.cwd || process.cwd(),
-      model: params.model || "mock-model",
-      sandbox: params.sandbox || "workspace-write",
-      approvalPolicy: params.approvalPolicy || "on-request",
-      name: "resumed",
+      source: saved?.source || "cli",
+      cwd: params.cwd || saved?.cwd || process.cwd(),
+      model: params.model || saved?.model || "mock-model",
+      sandbox: params.sandbox || saved?.sandbox || "workspace-write",
+      approvalPolicy: params.approvalPolicy || saved?.approvalPolicy || "on-request",
+      name: saved?.name || "resumed",
     };
-    if (params.model) m.model = params.model;
     if (params.config) m.reasoningEffort = params.config.model_reasoning_effort;
     threadMeta.set(m.id, m);
     return send({ jsonrpc: "2.0", id, result: { thread: m, ...m } });

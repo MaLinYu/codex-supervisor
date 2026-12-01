@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/cxgit12138/codex-supervisor?color=blue)](https://github.com/cxgit12138/codex-supervisor/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-green.svg)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.13-green.svg)](https://nodejs.org/)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-0-brightgreen.svg)](#)
 
 [中文文档](#中文文档) | [English](#english) | [更新日志 / Changelog](CHANGELOG.md)
@@ -47,7 +47,7 @@
 ### 环境要求
 
 - **Antigravity**（支持插件与 MCP Apps 侧栏）
-- **Node.js >= 22**
+- **Node.js >= 22.13**
 - 本机已安装并登录 **OpenAI Codex**（以下任一即可）：
   - **Codex Desktop App**（Windows 自动发现 `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`，macOS 自动发现 `/Applications/Codex.app/Contents/Resources/codex`）
   - **Codex CLI**（`codex` 已加入系统 `PATH`，或通过环境变量 `CODEX_BIN` 手动指定可执行文件路径）
@@ -203,7 +203,7 @@ codex-supervisor/
 ### Requirements
 
 - **Antigravity** with plugin and MCP Apps side-pane support
-- **Node.js >= 22**
+- **Node.js >= 22.13**
 - Local **OpenAI Codex** installed and authenticated (Codex Desktop App or `codex` CLI on `PATH`, or `CODEX_BIN` env var)
 
 ### Install & Upgrade

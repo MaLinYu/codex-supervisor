@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import vm from "node:vm";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, fork, spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { after, test } from "node:test";
@@ -116,10 +116,10 @@ test("changing host conversation discards a pending panel grant", async () => {
   assert.equal(resets.at(-1), undefined);
 });
 
-test("clearing the panel also removes previous home data from hidden elements", () => {
+test("home controls follow the bound model and clear previous conversation data", async () => {
   const elements = new Map();
   const element = () => ({
-    textContent: "", children: [], classList: { remove() {} },
+    textContent: "", children: [], dataset: {}, classList: { add() {}, remove() {} },
     append(...items) { this.children.push(...items); },
     replaceChildren(...items) { this.textContent = ""; this.children = items; },
   });
@@ -127,13 +127,33 @@ test("clearing the panel also removes previous home data from hidden elements", 
     if (!elements.has(id)) elements.set(id, element());
     return elements.get(id);
   };
-  const context = vm.createContext({ document: { getElementById, createElement: element }, clearTimeout });
+  const context = vm.createContext({
+    document: { getElementById, createElement: element }, Option: class {}, clearTimeout, setTimeout() {},
+  });
   vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/controls.js"), "utf8"), context);
-  const controls = context.panelControls(() => {}, () => {}, () => {});
-  const session = { threadId: "th-a", name: "owner a", cwd: "/old/work", model: "mock", effort: "high" };
-  controls.update({ current: session, recent: [session], defaults: {}, selection: {} });
+  const models = [
+    { id: "gpt-6.2-sol", supportedReasoningEfforts: ["max"] },
+    { id: "gpt-6.2-astra", supportedReasoningEfforts: ["ultra"] },
+  ];
+  let saved;
+  const controls = context.panelControls(async (tool, args) => {
+    if (tool === "model_catalog") return { models, configuredModel: "gpt-6.2-sol" };
+    assert.equal(tool, "save_session");
+    saved = args;
+    return { selection: {} };
+  }, () => {}, () => {});
+  const session = { threadId: "th-a", name: "owner a", cwd: "/old/work", model: "gpt-6.2-astra", effort: "ultra" };
+  controls.update({ current: session, recent: [session], defaults: { model: "gpt-6.2-sol", effort: "" },
+    selection: { model: "gpt-6.2-sol", effort: "max" } });
   assert.equal(getElementById("current-name").textContent, "owner a");
   assert.equal(getElementById("recent").children.length, 1);
+  await controls.loadModels();
+  const picker = getElementById("session-model");
+  picker.value = "";
+  await picker.onchange({ target: picker });
+  assert.equal(saved.threadId, "th-a");
+  assert.equal(saved.patch.model, "");
+  assert.equal(saved.patch.effort, "");
   controls.reset();
   assert.equal(getElementById("current-name").textContent, "");
   assert.equal(getElementById("current-meta").textContent, "");
@@ -250,15 +270,9 @@ test("pending session choices and global defaults apply to a new thread, and hom
   assert.equal(latest.home.recent.length, 5);
   assert.ok(!latest.home.recent.some(thread => thread.threadId === latest.home.current.threadId));
   const third = cli("b", "start");
-  cli("a", "resume", third.threadId, "--claim", "--model", "after-claim", "--effort", "high");
+  cli("a", "resume", third.threadId, "--claim");
   const claimed = await result("read_panel", { ticket });
   assert.equal(claimed.home.current.threadId, third.threadId);
-  assert.equal(claimed.home.current.model, "after-claim");
-  assert.equal(claimed.home.current.effort, "high");
-  assert.deepEqual(rpcCalls("thread/resume").slice(-2).map(({ model, config }) => ({ model, config })), [
-    { model: undefined, config: undefined },
-    { model: "after-claim", config: { model_reasoning_effort: "high" } },
-  ]);
 }));
 
 test("implicit send inherits; session choices are owner-scoped and explicit send wins", () => withBridge(async cli => {
@@ -294,10 +308,110 @@ test("implicit send inherits; session choices are owner-scoped and explicit send
 test("claim denial cannot send configuration to an active foreign thread", () => withBridge(async cli => {
   const { threadId } = cli("a", "start", "--prompt", "plan_then_stay:working");
   assert.throws(() => cli("b", "resume", threadId, "--claim", "--model", "denied", "--effort", "high"));
-  assert.deepEqual(rpcCalls("thread/resume"), [{ threadId, excludeTurns: true }]);
+  assert.deepEqual(rpcCalls("thread/read"), [{ threadId, includeTurns: false }]);
+  assert.deepEqual(rpcCalls("thread/resume"), []);
   const { ticket } = cli("a", "panel", threadId);
   assert.equal((await result("read_panel", { ticket })).home.current.model, "mock-model");
 }));
+
+test("cold resume checks source and applies overrides on its first load", () => withBridge(async cli => {
+  const cwd = fs.mkdtempSync(path.join(temp, "cold-cwd-"));
+  const overrides = ["--model", "gpt-6.2-astra", "--effort", "max", "--cwd", cwd];
+  assert.throws(() => cli("a", "resume", "cold-child", ...overrides), /confirmed top-level/);
+  assert.deepEqual(rpcCalls("thread/resume"), []);
+
+  const restored = cli("a", "resume", "cold-root", ...overrides);
+  assert.equal(restored.ownerConversationId, "a");
+  assert.deepEqual([restored.effective.model, restored.effective.effort, restored.effective.cwd], ["gpt-6.2-astra", "max", cwd]);
+  assert.deepEqual(rpcCalls("thread/read").map(call => call.threadId), ["cold-child", "cold-root"]);
+  assert.deepEqual(rpcCalls("thread/resume"), [{
+    threadId: "cold-root", excludeTurns: true, model: "gpt-6.2-astra", cwd,
+    config: { model_reasoning_effort: "max" },
+  }]);
+}));
+
+test("a claim with rejected overrides keeps the previous owner and ticket", () => withBridge(async cli => {
+  const { threadId } = cli("a", "start", "--model", "mock-model", "--effort", "low");
+  const { ticket } = cli("a", "panel", threadId);
+  const cwd = fs.mkdtempSync(path.join(temp, "other-cwd-"));
+  assert.throws(() => cli("b", "resume", threadId, "--claim", "--cwd", cwd), /constraint mismatch.*cwd/);
+  assert.throws(() => cli("b", "resume", threadId, "--claim", "--model", "second-model", "--effort", "high"), /constraint mismatch.*model.*effort/);
+  assert.equal((await result("read_panel", { ticket })).activeThreadId, threadId);
+  const { port, token } = JSON.parse(fs.readFileSync(path.join(stateDir, "daemon.json")));
+  const denied = await fetch("http://127.0.0.1:" + port + "/panel/grant", {
+    method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ ownerConversationId: "b", threadId }),
+  });
+  assert.equal(denied.status, 403);
+  cli("b", "resume", threadId, "--claim");
+  assert.equal((await tool("read_panel", { ticket })).isError, true);
+}));
+
+test("global and session effort saves use the selected model's catalog", () => withBridge(async cli => {
+  const { ticket } = cli("a", "panel");
+  assert.equal((await tool("save_settings", { ticket, patch: { effort: "max" } })).isError, true);
+  const settings = await result("save_settings", { ticket, patch: { model: "gpt-6.2-astra", effort: "ultra" } });
+  assert.equal(settings.effort, "ultra");
+  assert.equal((await result("read_settings", { ticket })).effort, "ultra");
+  assert.equal((await tool("save_settings", { ticket, patch: { effort: "max" } })).isError, true);
+  assert.equal((await tool("save_settings", { ticket, patch: { model: "gpt-6.2-sol" } })).isError, true);
+  const { threadId } = cli("a", "start", "--model", "gpt-6.2-sol");
+  assert.equal((await result("save_session", { ticket, threadId, patch: { effort: "max" } })).selection.effort, "max");
+  assert.equal((await tool("save_session", { ticket, threadId, patch: { effort: "ultra" } })).isError, true);
+  assert.equal((await tool("save_session", { ticket, threadId, patch: { model: "gpt-6.2-astra" } })).isError, true);
+  assert.equal((await result("read_panel", { ticket })).home.selection.effort, "max");
+  const catalogReads = rpcCalls("model/list").length;
+  assert.equal((await result("save_session", { ticket, threadId, patch: { effort: "" } })).selection.effort, undefined);
+  assert.equal((await result("save_settings", { ticket, patch: { effort: "" } })).effort, "");
+  assert.equal(rpcCalls("model/list").length, catalogReads);
+}));
+
+test("settings writers in separate processes wait and recover when a writer exits", async () => {
+  const dir = fs.mkdtempSync(path.join(temp, "settings-processes-"));
+  const preferenceDir = path.join(dir, "config", "codex-supervisor");
+  fs.mkdirSync(preferenceDir, { recursive: true });
+  fs.writeFileSync(path.join(preferenceDir, "settings.lock"), "");
+  const children = [];
+  function writer(patch, hold = "") {
+    const child = fork(path.join(root, "tests/fixtures/settings-writer.mjs"), [dir, JSON.stringify(patch), hold], {
+      env: { ...process.env, AGY_CONFIG_DIR: path.dirname(preferenceDir) }, windowsHide: true,
+    });
+    const exit = once(child, "exit");
+    children.push({ child, exit });
+    const firstMessage = Promise.race([
+      once(child, "message").then(([message]) => message),
+      exit.then(() => { throw new Error("Writer exited before reporting lock state"); }),
+    ]);
+    return { child, exit, firstMessage };
+  }
+  try {
+    const release = path.join(dir, "release");
+    const first = writer({ model: "first" }, release);
+    assert.equal(await first.firstMessage, "locked");
+    const second = writer({ effort: "high" });
+    assert.equal(await second.firstMessage, "busy");
+    fs.writeFileSync(release, "");
+    assert.deepEqual(await first.exit, [0, null]);
+    assert.deepEqual(await second.exit, [0, null]);
+    const file = path.join(preferenceDir, "settings.json");
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: false });
+
+    const crash = path.join(dir, "crash");
+    const dead = writer({ model: "not-written" }, crash);
+    assert.equal(await dead.firstMessage, "locked");
+    const next = writer({ openDesktop: true });
+    assert.equal(await next.firstMessage, "busy");
+    dead.child.kill("SIGKILL");
+    await dead.exit;
+    assert.deepEqual(await next.exit, [0, null]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(file)), { model: "first", effort: "high", openDesktop: true });
+  } finally {
+    for (const { child, exit } of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+      await exit;
+    }
+  }
+});
 
 test("thread settings notifications do not rewrite an active turn without its ID", () => withBridge(async cli => {
   const { threadId } = cli("a", "start", "--model", "selected", "--effort", "high");

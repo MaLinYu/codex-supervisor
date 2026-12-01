@@ -11,6 +11,7 @@ import path from "node:path";
 import os from "node:os";
 import http from "node:http";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -965,25 +966,9 @@ await test("20. Ancestor ReparsePoint (junction ABOVE STATE_DIR) is rejected bef
   }
 });
 
-await test("21. Concurrent dual-start produces strictly ONE winner & stale daemon.lock refuses unsafe uncoordinated unlink", async () => {
+await test("21. Concurrent dual-start produces strictly ONE winner", async () => {
   const dir = makeTmpState("t21-race");
-  // 21a. On Windows, pre-seeded stale daemon.lock MUST NOT be blindly unlinked (mixed-version safety)
-  const stalePath = path.join(dir, "daemon.lock");
-  if (IS_WIN) {
-    fs.writeFileSync(stalePath, JSON.stringify({ pid: 999999, instanceId: "999999-1", startedAt: new Date(0).toISOString() }));
-    let staleRefused = false;
-    try {
-      const { proc } = await startDaemon(dir);
-      await stopDaemon(dir, proc);
-    } catch (err) {
-      staleRefused = /refusing uncoordinated auto-removal/i.test(err.message);
-    }
-    assert.equal(staleRefused, true, "Must refuse uncoordinated auto-removal of stale daemon.lock on Windows");
-    assert.equal(fs.existsSync(stalePath), true, "Stale daemon.lock must remain untouched on refusal");
-    fs.unlinkSync(stalePath);
-  }
 
-  // 21b. Clean concurrent dual-start produces strictly ONE winner
   const spawnContender = () =>
     new Promise((resolve, reject) => {
       const proc = spawn(process.execPath, [DAEMON], {
@@ -1090,16 +1075,23 @@ await test("23. codex-ctl normal startup rejects ancestor junction WITHOUT pre-c
   }
 });
 
-await test("24. Windows kernel mutex releases immediately after SIGKILL & serializes concurrent restart", async () => {
+await test("24. Windows recovers a killed legacy process's lock and keeps it against a delayed rename", async () => {
   if (!IS_WIN) return;
   const dir = makeTmpState("t24-sigkill");
-  const { proc } = await startDaemon(dir);
-  // Abrupt SIGKILL (no cleanupAndExit!)
-  proc.kill("SIGKILL");
-  await sleep(150);
-
-  // Stale daemon.lock left by SIGKILL is preserved safely until cleared; once cleared, kernel pipe is already free!
-  fs.unlinkSync(path.join(dir, "daemon.lock"));
+  const lockPath = path.join(dir, "daemon.lock");
+  const legacy = spawn(process.execPath, ["-e", `
+    const fs = require("node:fs");
+    fs.writeFileSync(process.argv[1], JSON.stringify({ pid: process.pid }), { flag: "wx" });
+    console.log("locked");
+    process.stdin.resume();
+  `, lockPath], { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
+  const exited = once(legacy, "exit");
+  await Promise.race([once(legacy.stdout, "data"), exited.then(() => { throw new Error("Legacy lock holder exited early"); })]);
+  legacy.kill("SIGKILL");
+  await exited;
+  const stalePid = JSON.parse(fs.readFileSync(lockPath, "utf8")).pid;
+  assert.equal(stalePid, legacy.pid);
+  assert.throws(() => process.kill(stalePid, 0), { code: "ESRCH" });
 
   // Immediately race two fresh daemons against the same STATE_DIR
   const spawnOne = () =>
@@ -1131,12 +1123,16 @@ await test("24. Windows kernel mutex releases immediately after SIGKILL & serial
       });
     });
 
-  const [a, b] = await Promise.all([spawnOne(), spawnOne()]);
+  const reader = fs.openSync(lockPath, "r");
+  const [a, b] = await Promise.all([spawnOne(), spawnOne()]).finally(() => fs.closeSync(reader));
   try {
     const winners = [a, b].filter((x) => x.msg.ready === true);
     const losers = [a, b].filter((x) => x.msg.alreadyRunning === true);
     assert.equal(winners.length, 1);
     assert.equal(losers.length, 1);
+    // A pre-pipe daemon may have read the dead PID before this daemon acquired the lock.
+    assert.throws(() => fs.renameSync(lockPath, lockPath + ".stale"), { code: "EBUSY" });
+    assert.equal(JSON.parse(fs.readFileSync(lockPath, "utf8")).pid, winners[0].proc.pid);
   } finally {
     await stopDaemon(dir, a.msg.ready ? a.proc : b.proc);
     try { a.proc.kill(); } catch {}
@@ -1224,6 +1220,24 @@ await test("25. Windows path alias (case/8.3 short name) mutex & live legacy dae
     }
   } finally {
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+await test("26. Windows releases the active lock when Bridge exits even with an open reader", async () => {
+  if (!IS_WIN) return;
+  const dir = makeTmpState("t26-lock-reader");
+  const { proc } = await startDaemon(dir);
+  const reader = fs.openSync(path.join(dir, "daemon.lock"), "r");
+  const exited = once(proc, "exit");
+  let next;
+  try {
+    proc.kill("SIGKILL");
+    await exited;
+    next = await startDaemon(dir);
+    assert.equal(next.info.ready, true);
+  } finally {
+    fs.closeSync(reader);
+    if (next?.info.ready) await stopDaemon(dir, next.proc);
   }
 });
 

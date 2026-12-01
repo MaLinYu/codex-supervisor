@@ -117,7 +117,7 @@ function validateAndCanonicalizePosixStatePath(dirPath) {
 }
 
 // Fixed static PowerShell script: NEVER interpolates dynamic paths into source code.
-// Receives target path and mode strictly as data via CODEX_BRIDGE_ACL_TARGET / CODEX_BRIDGE_ACL_MODE.
+// Receives the target path, mode and lock contents through the environment.
 const WINDOWS_ACL_STATIC_SCRIPT = [
   "$ErrorActionPreference = 'Stop'",
   "$mode = $env:CODEX_BRIDGE_ACL_MODE",
@@ -158,6 +158,54 @@ const WINDOWS_ACL_STATIC_SCRIPT = [
   "Assert-AncestorsClean $root",
   "Assert-DescendantsClean $root",
   "if ($mode -eq 'check_only') { exit 0 }",
+  "if ($mode -eq 'hold_lock') {",
+  "  $lock = Join-Path $root 'daemon.lock'",
+  "  Add-Type -Namespace CodexSupervisor -Name WinLock -UsingNamespace Microsoft.Win32.SafeHandles -MemberDefinition '",
+  "    [DllImport(\"kernel32.dll\", SetLastError = true)]",
+  "    public static extern bool SetFileInformationByHandle(SafeFileHandle file, int informationClass, ref uint info, int size);",
+  "  '",
+  "  if ($env:CODEX_BRIDGE_STALE_LOCK) {",
+  "    $old = $null",
+  "    try {",
+  "      $old = [IO.FileStream]::new($lock, [IO.FileMode]::Open, [Security.AccessControl.FileSystemRights]'Read, Delete', [IO.FileShare]::Read, 4096, [IO.FileOptions]::None)",
+  "    } catch [IO.FileNotFoundException] {}",
+  "    catch [IO.IOException] {",
+  "      if (($_.Exception.HResult -band 0xffff) -eq 32) { exit 0 }",
+  "      throw",
+  "    }",
+  "    if ($old) {",
+  "      try {",
+  "        $bytes = [IO.MemoryStream]::new()",
+  "        $old.CopyTo($bytes)",
+  "        if (('b64:' + [Convert]::ToBase64String($bytes.ToArray())) -cne $env:CODEX_BRIDGE_STALE_LOCK) { exit 0 }",
+  "        [uint32]$delete = 3",
+  "        # FileDispositionInfoEx removes the name even while a reader still has the old file open.",
+  "        if (![CodexSupervisor.WinLock]::SetFileInformationByHandle($old.SafeFileHandle, 21, [ref]$delete, 4)) {",
+  "          throw [ComponentModel.Win32Exception]::new()",
+  "        }",
+  "      } finally { $old.Dispose() }",
+  "    }",
+  "  }",
+  "  try {",
+  "    $held = [IO.FileStream]::new($lock, [IO.FileMode]::CreateNew, [Security.AccessControl.FileSystemRights]'Write, Delete', [IO.FileShare]::Read, 4096, [IO.FileOptions]::DeleteOnClose)",
+  "  } catch [IO.IOException] {",
+  "    if (($_.Exception.HResult -band 0xffff) -in @(32, 80, 183)) { exit 0 }",
+  "    throw",
+  "  }",
+  "  try {",
+  "    [uint32]$closeFlags = 0xB",
+  "    # DELETE | POSIX_SEMANTICS | ON_CLOSE also releases the filename on exit while readers remain.",
+  "    if (![CodexSupervisor.WinLock]::SetFileInformationByHandle($held.SafeFileHandle, 21, [ref]$closeFlags, 4)) {",
+  "      throw [ComponentModel.Win32Exception]::new()",
+  "    }",
+  "    $record = [Text.Encoding]::UTF8.GetBytes($env:CODEX_BRIDGE_LOCK_RECORD)",
+  "    $held.Write($record, 0, $record.Length)",
+  "    $held.Flush()",
+  "    [Console]::WriteLine('locked')",
+  "    $null = [Console]::ReadLine()",
+  "  } finally { $held.Dispose() }",
+  "  exit 0",
+  "}",
   "$userSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
   "$sysSid = 'S-1-5-18'",
   "$userObj = New-Object System.Security.Principal.SecurityIdentifier($userSid)",
@@ -202,19 +250,24 @@ const WINDOWS_ACL_STATIC_SCRIPT = [
 ].join("\n");
 const WINDOWS_ACL_ENCODED = Buffer.from(WINDOWS_ACL_STATIC_SCRIPT, "utf16le").toString("base64");
 
-function runWindowsAclScript(mode, targetDir) {
-  const psBin = fs.existsSync("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
-    ? "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
-    : "powershell.exe";
-  const childEnv = {
+const WINDOWS_POWERSHELL_PATH = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+const WINDOWS_POWERSHELL = fs.existsSync(WINDOWS_POWERSHELL_PATH) ? WINDOWS_POWERSHELL_PATH : "powershell.exe";
+const WINDOWS_SCRIPT_ARGS = ["-NoProfile", "-NonInteractive", "-EncodedCommand", WINDOWS_ACL_ENCODED];
+
+function windowsScriptEnv(mode, targetDir) {
+  const env = {
     ...process.env,
     CODEX_BRIDGE_ACL_MODE: mode,
     CODEX_BRIDGE_ACL_TARGET: path.resolve(targetDir),
   };
-  delete childEnv.PSModulePath;
-  const res = spawnSync(psBin, ["-NoProfile", "-NonInteractive", "-EncodedCommand", WINDOWS_ACL_ENCODED], {
+  delete env.PSModulePath;
+  return env;
+}
+
+function runWindowsAclScript(mode, targetDir) {
+  const res = spawnSync(WINDOWS_POWERSHELL, WINDOWS_SCRIPT_ARGS, {
     encoding: "utf8",
-    env: childEnv,
+    env: windowsScriptEnv(mode, targetDir),
     windowsHide: true,
     timeout: 15_000,
   });
@@ -329,21 +382,19 @@ function isPidDefinitelyDead(pid) {
 }
 
 function inspectLockStaleness() {
+  let snapshot;
   try {
-    const info = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
-    if (isPidAlive(info.pid)) {
-      return { stale: false, missing: false };
-    }
-    return { stale: isPidDefinitelyDead(info.pid), missing: false };
+    snapshot = fs.readFileSync(LOCK_FILE);
+    const info = JSON.parse(snapshot.toString("utf8"));
+    if (isPidAlive(info.pid)) return { stale: false, missing: false };
+    return { stale: isPidDefinitelyDead(info.pid), missing: false, snapshot };
   } catch (err) {
-    if (err && err.code === "ENOENT") return { stale: false, missing: true };
-    // Corrupt or mid-write lock: treat as stale only if older than 5s
+    if (err.code === "ENOENT") return { stale: false, missing: true };
     try {
       const st = fs.statSync(LOCK_FILE);
-      return { stale: Date.now() - st.mtimeMs >= 5000, missing: false };
+      return { stale: Date.now() - st.mtimeMs >= 5000, missing: false, snapshot };
     } catch (stErr) {
-      if (stErr && stErr.code === "ENOENT") return { stale: false, missing: true };
-      return { stale: false, missing: false };
+      return { stale: false, missing: stErr.code === "ENOENT" };
     }
   }
 }
@@ -370,7 +421,41 @@ function writeNewStartupLockExclusive() {
 }
 
 let ownsLock = false;
-let winMutexServer = null;
+let windowsLockHolder;
+
+function holdWindowsLock(snapshot) {
+  const env = windowsScriptEnv("hold_lock", STATE_DIR);
+  env.CODEX_BRIDGE_STALE_LOCK = snapshot ? "b64:" + snapshot.toString("base64") : "";
+  env.CODEX_BRIDGE_LOCK_RECORD = JSON.stringify({ pid: process.pid, instanceId: INSTANCE_ID, startedAt: new Date().toISOString() });
+  const child = spawn(WINDOWS_POWERSHELL, WINDOWS_SCRIPT_ARGS, {
+    env, windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stderr = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", chunk => { stderr += chunk; });
+  const lines = readline.createInterface({ input: child.stdout });
+  return new Promise((resolve, reject) => {
+    const timeout = setTimeout(() => child.kill(), 15_000);
+    child.once("error", reject);
+    lines.once("line", line => {
+      if (line !== "locked") return;
+      clearTimeout(timeout);
+      windowsLockHolder = child;
+      resolve(true);
+    });
+    child.once("close", code => {
+      clearTimeout(timeout);
+      if (windowsLockHolder === child) {
+        windowsLockHolder = undefined;
+        cleanupAndExit(1);
+      } else if (code === 0) {
+        resolve(false);
+      } else {
+        reject(new Error("Windows startup lock failed: " + stderr.trim()));
+      }
+    });
+  });
+}
 
 function computeWindowsPhysicalPipeKey(dirPath) {
   // Deterministic single physical identity: fail loudly if realpath/stat fails (never silently diverge between two contenders)
@@ -395,47 +480,24 @@ function acquireWindowsKernelMutex() {
       }
     };
     srv.once("error", onErr);
-    srv.listen({ path: pipePath, exclusive: true }, () => {
+    srv.listen({ path: pipePath, exclusive: true }, async () => {
       srv.off("error", onErr);
       srv.on("error", () => {});
-      // Mixed-version compatibility: acquire LOCK_FILE via shared exclusive `wx` protocol
-      // so a legacy v1 daemon (without named pipe) racing on `wx` is NEVER overwritten.
-      // Never auto-unlink an existing stale LOCK_FILE on Windows because a concurrent legacy v1
-      // daemon does not participate in the named pipe and could replace LOCK_FILE before unlink.
-      const releaseAndYield = () => {
-        try { srv.close(); } catch {}
-        resolve(false);
-      };
       try {
-        try {
-          writeNewStartupLockExclusive();
-        } catch (wErr) {
-          if (!wErr || wErr.code !== "EEXIST") throw wErr;
-          const legacyCheck = inspectLockStaleness();
-          if (legacyCheck.missing) {
-            // Disappeared concurrently; retry exclusive wx once without unlinking anything
-            try {
-              writeNewStartupLockExclusive();
-            } catch (wErr2) {
-              if (wErr2 && wErr2.code === "EEXIST") return releaseAndYield();
-              throw wErr2;
-            }
-          } else if (!legacyCheck.stale) {
-            return releaseAndYield();
-          } else {
-            throw new Error(
-              `Stale lock file exists at ${LOCK_FILE}; refusing uncoordinated auto-removal for mixed-version safety. Remove it manually if no daemon is running.`
-            );
-          }
+        const check = inspectLockStaleness();
+        // Keep a readable, non-renamable file while the daemon runs for older daemons without a pipe.
+        const canAcquire = check.missing || (check.stale && check.snapshot);
+        if (!canAcquire || !await holdWindowsLock(check.snapshot)) {
+          srv.close();
+          resolve(false);
+          return;
         }
+        srv.unref();
+        resolve(true);
       } catch (err) {
-        try { srv.close(); } catch {}
-        return reject(err);
+        srv.close();
+        reject(err);
       }
-
-      srv.unref();
-      winMutexServer = srv;
-      resolve(true);
     });
   });
 }
@@ -7100,22 +7162,13 @@ function cleanupAndExit(code = 0) {
   } catch {}
   // Terminate child process BEFORE releasing startup lock
   killCodexTree();
-  if (winMutexServer) {
-    try {
-      winMutexServer.close();
-    } catch {}
-    winMutexServer = null;
+  if (windowsLockHolder) {
+    // The helper deletes its lock on close. Keep the pipe until then.
+    windowsLockHolder.once("close", () => process.exit(code));
+    windowsLockHolder.stdin.end();
+    return;
   }
-  if (ownsLock) {
-    try {
-      if (fs.existsSync(LOCK_FILE)) {
-        const info = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
-        if (info.instanceId === INSTANCE_ID || (!info.instanceId && info.pid === process.pid)) {
-          fs.unlinkSync(LOCK_FILE);
-        }
-      }
-    } catch {}
-  }
+  if (ownsLock) unlinkOwnedStateFile(LOCK_FILE);
   process.exit(code);
 }
 

@@ -96,7 +96,7 @@ git clone https://github.com/cxgit12138/codex-supervisor.git "$HOME/.gemini/conf
 
 ### 快速上手
 
-草稿侧栏会在对话建立后自动连接。Bridge 重启后，在所属对话恢复线程会重新建立绑定。派单前即可在已建立的对话主页选择模型和思考强度。要从对话中打开特定线程，Antigravity 可以运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`。
+草稿侧栏会在对话建立后自动连接。Bridge 重启后，侧栏会自动恢复已保存归属的当前绑定和最近会话。旧版只留下绑定与日志的线程，需要在所属对话通过 `node $CTL resume <threadId> --claim` 确认一次归属。派单前即可在已建立的对话主页选择模型和思考强度。要从对话中打开特定线程，Antigravity 可以运行 `node $CTL panel <threadId>`，把返回的 `ticket` 交给 `open_thread`。
 
 启用插件后，直接在 Antigravity 对话中用自然语言指挥即可：
 

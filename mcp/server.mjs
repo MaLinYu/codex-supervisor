@@ -114,6 +114,11 @@ export async function handle(method, params = {}) {
           } else {
             state = await buildPanelState({ threadId: threadId ?? scope.threadId, etag }, { ...options, home: scope });
           }
+          if (scope.threadIds.length) {
+            // Ownership can change while the panel is reading the logs.
+            const latest = new Set((await panelRequest("scope", ticket, {})).threadIds);
+            if (scope.threadIds.some(id => !latest.has(id))) throw new Error("监管会话归属已变更，请重新连接面板。");
+          }
         }
         if (tool.name === "model_catalog") state = await panelRequest("models", ticket, {});
         if (tool.name === "check_updates") {

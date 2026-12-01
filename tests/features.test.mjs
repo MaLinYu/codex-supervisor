@@ -10,6 +10,7 @@ import { after, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createPanelAccess } from "../skills/codex-supervisor/scripts/panel-access.mjs";
 import { readUsage } from "../lib/usage.mjs";
+import { threadOwnerFile } from "../lib/thread-ownership.mjs";
 import { createUpdateChecker, pluginVersion, repositoryUrl } from "../lib/update.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -219,24 +220,149 @@ async function withBridge(run) {
   for (const dir of [stateDir, configDir, process.env.CODEX_HOME, rpcLog]) fs.rmSync(dir, { recursive: true, force: true });
   const env = { ...process.env, CODEX_BIN: process.execPath, MOCK_PANEL_RPC_LOG: rpcLog };
   const scripts = path.join(root, "skills/codex-supervisor/scripts");
-  const child = spawn(process.execPath, [path.join(scripts, "bridge-daemon.mjs")], {
-    env, cwd: path.join(root, "tests/fixtures"), stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
-  });
-  const done = once(child, "exit");
+  let child, done;
+  async function start(extraEnv) {
+    child = spawn(process.execPath, [path.join(scripts, "bridge-daemon.mjs")], {
+      env: { ...env, ...extraEnv }, cwd: path.join(root, "tests/fixtures"), stdio: ["ignore", "pipe", "inherit"], windowsHide: true,
+    });
+    done = once(child, "exit");
+    await Promise.race([once(child.stdout, "data"), done.then(() => { throw new Error("Bridge exited before ready"); })]);
+  }
   function cli(owner, ...args) {
     return JSON.parse(execFileSync(process.execPath, [path.join(scripts, "codex-ctl.mjs"), ...args], {
       env: { ...env, ANTIGRAVITY_CONVERSATION_ID: owner }, encoding: "utf8", windowsHide: true, timeout: 15000,
     }));
   }
-  try {
-    await Promise.race([once(child.stdout, "data"), done.then(() => { throw new Error("Bridge exited before ready"); })]);
-    await run(cli);
-  } finally {
-    if (child.exitCode === null && fs.existsSync(path.join(stateDir, "daemon.json"))) cli("", "stop");
-    else if (child.exitCode === null) child.kill();
+  async function stop() {
+    const discovery = path.join(stateDir, "daemon.json");
+    if (child.exitCode === null && fs.existsSync(discovery)) {
+      assert.equal(JSON.parse(fs.readFileSync(discovery)).pid, child.pid);
+      cli("", "stop");
+    } else if (child.exitCode === null) child.kill();
     await done;
   }
+  async function restart(afterStop = () => {}, extraEnv) {
+    await stop();
+    afterStop();
+    await start(extraEnv);
+  }
+  try {
+    await start();
+    await run(cli, restart);
+  } finally {
+    await stop();
+  }
 }
+
+test("cold panels restore owned messages and history without loading Codex threads", () => withBridge(async (cli, restart) => {
+  const cwd = path.join(root, "tests/fixtures");
+  const old = cli("a", "start", "--name", "A history", "--model", "gpt-6.2-sol", "--effort", "high", "--cwd", cwd);
+  cli("a", "send", old.threadId, "--prompt", "mock_panel_child");
+  const current = cli("a", "fork", old.threadId, "--name", "A current", "--prompt", "mock_usage");
+  const other = cli("b", "start", "--name", "B current");
+  const oldTicket = cli("a", "panel", current.threadId).ticket;
+  const rpcCount = () => ["thread/read", "thread/resume", "turn/start"].map(method => rpcCalls(method).length);
+  const callsBefore = rpcCount();
+
+  await restart();
+  assert.equal((await tool("read_panel", { ticket: oldTicket })).isError, true);
+  const opened = (await paneTool("a", "connect_panel")).structuredContent;
+  assert.equal(opened.threadId, current.threadId);
+  const panel = (await paneTool("a", "read_panel", opened)).structuredContent;
+  assert.equal(panel.home.current.threadId, current.threadId);
+  assert.deepEqual(panel.home.recent.map(thread => thread.threadId), [old.threadId]);
+  assert.ok(panel.active.messages.some(message => message.text.includes("用量已记录")));
+  assert.equal(panel.active.meta.model, "gpt-6.2-sol");
+  assert.equal(panel.active.meta.effort, "high");
+  assert.equal(panel.active.meta.cwd, cwd);
+  const childId = old.threadId + "-child";
+  assert.ok(panel.sessions.some(thread => thread.threadId === childId && thread.rootParentThreadId === old.threadId));
+  const child = (await paneTool("a", "read_panel", { ticket: opened.ticket, threadId: childId })).structuredContent;
+  assert.ok(child.active.messages.some(message => message.text === "Child timeline for " + old.threadId));
+  assert.equal((await paneTool("b", "read_panel", opened)).isError, true);
+  assert.equal((await paneTool("a", "read_panel", { ticket: opened.ticket, threadId: other.threadId })).isError, true);
+  const choice = await paneTool("a", "save_session", { ...opened, patch: { effort: "max" } });
+  assert.equal(choice.structuredContent.selection.effort, "max");
+  assert.throws(() => cli("a", "send", current.threadId, "--prompt", "read-only history"), /not managed/);
+  assert.throws(() => cli("b", "resume", current.threadId, "--prompt", "not the owner"), /owning conversation/);
+  assert.deepEqual(rpcCount(), callsBefore);
+
+  const anchored = cli("a", "panel", current.threadId).ticket;
+  const ownerFile = threadOwnerFile(stateDir, current.threadId);
+  fs.renameSync(ownerFile, ownerFile + ".saved");
+  fs.mkdirSync(ownerFile);
+  try {
+    assert.throws(() => cli("b", "resume", current.threadId, "--claim"), /rename/);
+    assert.equal((await paneTool("a", "read_panel", { ticket: anchored })).structuredContent.activeThreadId, current.threadId);
+  } finally {
+    fs.rmdirSync(ownerFile);
+    fs.renameSync(ownerFile + ".saved", ownerFile);
+  }
+
+  let scopes = 0;
+  const fetchBeforeClaim = globalThis.fetch;
+  globalThis.fetch = (url, options) => {
+    if (String(url).endsWith("/panel/scope") && options.headers.Authorization === "Panel " + opened.ticket && ++scopes === 2) {
+      cli("b", "resume", current.threadId, "--claim");
+    }
+    return fetchBeforeClaim(url, options);
+  };
+  try {
+    assert.equal((await paneTool("a", "read_panel", opened)).isError, true);
+  } finally {
+    globalThis.fetch = fetchBeforeClaim;
+  }
+  assert.equal(scopes, 2);
+  assert.equal((await paneTool("b", "connect_panel")).structuredContent.threadId, current.threadId);
+  cli("b", "resume", other.threadId);
+  await restart();
+  const previous = (await paneTool("a", "connect_panel")).structuredContent;
+  assert.equal(previous.threadId, null);
+  const previousPanel = (await paneTool("a", "read_panel", { ticket: previous.ticket })).structuredContent;
+  assert.deepEqual(previousPanel.home.recent.map(thread => thread.threadId), [old.threadId]);
+  assert.equal((await paneTool("a", "read_panel", { ticket: previous.ticket, threadId: current.threadId })).isError, true);
+  const newOwner = (await paneTool("b", "connect_panel")).structuredContent;
+  const newPanel = (await paneTool("b", "read_panel", newOwner)).structuredContent;
+  assert.equal(newPanel.home.current.threadId, other.threadId);
+  assert.deepEqual(newPanel.home.recent.map(thread => thread.threadId), [current.threadId]);
+}));
+
+test("a resume without source cannot hide previously verified history", () => withBridge(async (cli, restart) => {
+  const { threadId, logPath } = cli("a", "start", "--name", "Restored root");
+  await restart(undefined, { MOCK_PANEL_SOURCELESS_RESUME: threadId });
+  const { ticket } = cli("a", "panel", threadId);
+  const stored = fs.readFileSync(logPath, "utf8");
+  assert.throws(() => cli("a", "resume", threadId), /Cannot verify the source/);
+  assert.deepEqual(rpcCalls("thread/read").map(call => call.threadId), [threadId]);
+  assert.equal(fs.readFileSync(logPath, "utf8"), stored);
+  assert.equal((await paneTool("a", "read_panel", { ticket })).structuredContent.activeThreadId, threadId);
+  await restart();
+  assert.equal((await paneTool("a", "connect_panel")).structuredContent.threadId, threadId);
+}));
+
+test("legacy logs need confirmed ownership and empty logs leave other history readable", () => withBridge(async (cli, restart) => {
+  const legacy = cli("legacy", "start", "--name", "Legacy");
+  const moved = cli("old-owner", "start");
+  const elsewhere = cli("new-owner", "start");
+  cli("new-owner", "resume", moved.threadId, "--claim");
+  cli("new-owner", "resume", elsewhere.threadId);
+  const older = cli("handoff", "start");
+  const current = cli("handoff", "start");
+  await restart(() => {
+    for (const thread of [legacy, moved]) fs.unlinkSync(threadOwnerFile(stateDir, thread.threadId));
+    fs.truncateSync(current.logPath, 0);
+  });
+  assert.equal((await paneTool("legacy", "connect_panel")).structuredContent.threadId, null);
+  assert.equal((await paneTool("old-owner", "connect_panel")).structuredContent.threadId, null);
+  assert.throws(() => cli("old-owner", "resume", moved.threadId), /verify the previous owner/);
+  cli("legacy", "resume", legacy.threadId, "--claim");
+  await restart();
+  assert.equal((await paneTool("legacy", "connect_panel")).structuredContent.threadId, legacy.threadId);
+  const opened = (await paneTool("handoff", "connect_panel")).structuredContent;
+  assert.equal(opened.threadId, null);
+  const panel = (await paneTool("handoff", "read_panel", { ticket: opened.ticket })).structuredContent;
+  assert.deepEqual(panel.home.recent.map(thread => thread.threadId), [older.threadId]);
+}));
 
 test("the MCP panel and scoped Bridge endpoint reject cross-conversation access", () => withBridge(async cli => {
   const first = cli("a", "start", "--name", "Conversation A");

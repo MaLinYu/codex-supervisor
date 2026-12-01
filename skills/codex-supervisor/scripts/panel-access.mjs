@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { threadIdPattern } from "../../../lib/thread-ownership.mjs";
 
-const threadIdPattern = /^[A-Za-z0-9_-]{1,128}$/;
 const lifetimeMs = 8 * 60 * 60 * 1000;
 
 function forbidden() {
@@ -17,13 +17,14 @@ export function matchesPanelOwner(ticket, owner) {
 }
 
 // A token belongs to one owning conversation and one generation of its anchor thread.
-export function createPanelAccess(owners, identities, now = Date.now) {
+export function createPanelAccess(owners, identities, now = Date.now, hasHistory = () => false) {
   const key = randomBytes(32);
   const sign = payload => createHmac("sha256", key).update(payload).digest();
   const ownsRoot = (owner, id) => {
     const identity = identities.get(id);
-    return threadIdPattern.test(id) && owners.get(id)?.ownerConversationId === owner &&
-      identity?.kind === "managed_root" && identity.sourceVerified !== false;
+    const record = owners.get(id);
+    return threadIdPattern.test(id) && record?.ownerConversationId === owner &&
+      (identity ? identity.kind === "managed_root" && identity.sourceVerified !== false : record.restored && hasHistory(id));
   };
 
   function issue(owner, threadId = null) {

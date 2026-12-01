@@ -463,7 +463,7 @@ test("session settings cannot be redirected outside the private state directory"
   assert.deepEqual(fs.readdirSync(outside), []);
 }));
 
-test("usage uses cumulative deltas and resets its baseline and dedup at thread_meta", async () => {
+test("usage keeps its baseline through resume and uses last after totals decrease", async () => {
   const day = new Date(2026, 10, 28, 12);
   const yesterday = new Date(2026, 10, 27, 12);
   const count = (inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens) =>
@@ -484,15 +484,15 @@ test("usage uses cumulative deltas and resets its baseline and dedup at thread_m
     { kind: "thread_meta", action: "resume" }, restarted, oldFormat, regressed, regressed,
   ].map(row => JSON.stringify(row)).join("\n") + '\n{"tokenUsage":');
   const stats = await readUsage([firstFile], day);
-  assert.equal(stats.periods[0].totalTokens, 265);
-  assert.equal(stats.periods[1].totalTokens, 365);
-  assert.equal(stats.periods[3].totalTokens, 365);
-  assert.equal(stats.periods[3].inputTokens, 292);
-  assert.equal(stats.periods[3].cachedInputTokens, 145);
-  assert.equal(stats.periods[3].outputTokens, 73);
-  assert.equal(stats.periods[3].reasoningOutputTokens, 14);
-  assert.equal(stats.periods[3].hitRate, 145 / 292);
-  assert.equal(stats.periods[3].partial, 2);
+  assert.equal(stats.periods[0].totalTokens, 255);
+  assert.equal(stats.periods[1].totalTokens, 355);
+  assert.equal(stats.periods[3].totalTokens, 355);
+  assert.equal(stats.periods[3].inputTokens, 284);
+  assert.equal(stats.periods[3].cachedInputTokens, 141);
+  assert.equal(stats.periods[3].outputTokens, 71);
+  assert.equal(stats.periods[3].reasoningOutputTokens, 13);
+  assert.equal(stats.periods[3].hitRate, 141 / 284);
+  assert.equal(stats.periods[3].partial, 1);
   assert.deepEqual(Object.keys(stats.days).sort(), ["2026-11-27", "2026-11-28"]);
   assert.equal((await readUsage([], day)).periods[0].hitRate, null);
 });
@@ -517,4 +517,30 @@ test("the MCP usage tool includes live and completed snapshots once and only for
   assert.ok(types.includes("event:turn_completed"));
   assert.equal((await tool("read_usage", { ticket, threadId: "th-2" })).isError, true);
   assert.equal((await tool("read_usage", {})).isError, true);
+}));
+
+test("resuming an active turn does not count its identical completion snapshot again", () => withBridge(async cli => {
+  const { threadId, turnId, logPath } = cli("a", "start", "--prompt", "mock_usage_until_steer");
+  const { ticket } = cli("a", "panel", threadId);
+  async function waitForLog(kind) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const rows = fs.readFileSync(logPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      if (rows.some(row => row.kind === kind)) return rows;
+      await delay(40);
+    }
+    assert.fail("Missing log record: " + kind);
+  }
+  await waitForLog("token_usage");
+  assert.equal((await result("read_usage", { ticket })).periods[0].totalTokens, 100);
+  cli("a", "resume", threadId);
+  cli("a", "steer", threadId, "--turn-id", turnId, "--prompt", "__complete_now__");
+  const rows = await waitForLog("event:turn_completed");
+  const sample = rows.findIndex(row => row.kind === "token_usage");
+  const resume = rows.findIndex(row => row.kind === "thread_meta" && row.action === "resume");
+  const completion = rows.findIndex(row => row.kind === "event:turn_completed");
+  assert.ok(sample >= 0 && sample < resume && resume < completion);
+  assert.equal(rows[sample].turnId, turnId);
+  assert.equal(rows[completion].turnId, turnId);
+  assert.deepEqual(rows[completion].data.tokenUsage.tokenUsage, rows[sample].tokenUsage);
+  assert.equal((await result("read_usage", { ticket })).periods[0].totalTokens, 100);
 }));

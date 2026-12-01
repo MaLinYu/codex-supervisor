@@ -27,6 +27,9 @@ globalThis.fetch = (url, options) => String(url).startsWith("https://api.github.
   Promise.resolve(Response.json([{ tag_name: latestTag }])) : nativeFetch(url, options);
 const { handle } = await import("../mcp/server.mjs");
 const tool = (name, args = {}) => handle("tools/call", { name, arguments: args });
+const paneTool = (owner, name, args = {}) => handle("tools/call", {
+  name, arguments: args, _meta: { "antigravity.google/conversation_id": owner },
+});
 async function result(name, args) {
   const output = await tool(name, args);
   assert.equal(output.isError, undefined, output.content[0]?.text);
@@ -64,6 +67,10 @@ test("MCP advertises one panel and an anonymous open does not disclose a thread"
   const { tools } = await handle("tools/list");
   assert.equal(tools.filter(item => item._meta?.["com.google.antigravity/ui"]).length, 1);
   assert.equal((await tool("open_thread")).structuredContent, undefined);
+  assert.equal((await tool("open_thread"))._meta, undefined);
+  assert.deepEqual(tools.find(item => item.name === "connect_panel")._meta.ui.visibility, ["app"]);
+  assert.deepEqual((await result("connect_panel", {})), { ticket: null, threadId: null });
+  assert.equal((await tool("connect_panel", { conversationId: "a" })).isError, true);
   for (const args of [{ conversationId: "a" }, { threadId: "thread-a" }, { callId: "123" }]) {
     assert.equal((await tool("open_thread", args)).isError, true);
   }
@@ -83,7 +90,7 @@ test("an old response cannot render after a view reset", async () => {
       return elements.get(id);
     },
   };
-  const seen = [], pending = [];
+  const seen = [], pending = [], connections = [];
   const context = vm.createContext({
     document, window: { addEventListener() {} }, AbortController,
     chatRenderer: () => state => seen.push(state.activeThreadId),
@@ -91,10 +98,18 @@ test("an old response cannot render after a view reset", async () => {
     setTimeout: () => 1, clearTimeout() {},
   });
   vm.runInContext(fs.readFileSync(path.join(root, "mcp/panel/view.js"), "utf8"), context);
-  const panel = context.startPanel((_, args, signal) => new Promise(resolve => pending.push({ args, signal, resolve })));
+  const panel = context.startPanel((name, args, signal) => {
+    if (name === "connect_panel") {
+      connections.push(args);
+      return Promise.resolve(args.ticket ? { ticket: args.ticket } : { ticket: "host-grant", threadId: "bound" });
+    }
+    return new Promise(resolve => pending.push({ args, signal, resolve }));
+  });
   panel.reset("old");
+  await new Promise(setImmediate);
   document.getElementById("usage-periods").textContent = "Old usage";
   panel.reset("new");
+  await new Promise(setImmediate);
   assert.equal(document.getElementById("usage-periods").textContent, "");
   assert.equal(pending[0].signal.aborted, true);
   assert.equal(pending[1].args.threadId, undefined);
@@ -104,9 +119,17 @@ test("an old response cannot render after a view reset", async () => {
   await new Promise(setImmediate);
   assert.ok(!seen.includes("old-thread"));
   assert.equal(seen.at(-1), "new-thread");
+  panel.reset();
+  await new Promise(setImmediate);
+  assert.deepEqual(Object.keys(connections.at(-1)), []);
+  assert.equal(pending.at(-1).args.ticket, "host-grant");
+  assert.equal(pending.at(-1).args.threadId, "bound");
+  pending.at(-1).resolve({ activeThreadId: "bound", home: {} });
+  await new Promise(setImmediate);
+  assert.equal(seen.at(-1), "bound");
 });
 
-test("changing host conversation discards a pending panel grant", async () => {
+test("a tool result can open the panel and changing conversations clears the grant", async () => {
   let app;
   const resets = [];
   const context = vm.createContext({
@@ -119,8 +142,22 @@ test("changing host conversation discards a pending panel grant", async () => {
     } },
   });
   vm.runInContext(fs.readFileSync(path.join(root, "mcp/transport.js"), "utf8"), context);
+  app.ontoolinput({ arguments: {} });
+  app.ontoolresult({ content: [], _meta: { ticket: "first-ticket" } });
   await Promise.resolve();
+  assert.equal(resets.at(-1), "first-ticket");
+  app.ontoolinput({ arguments: {} });
+  app.ontoolresult({ content: [] });
+  assert.equal(resets.at(-1), undefined);
+  app.ontoolresult({ isError: true, _meta: { ticket: "invalid" } });
+  assert.equal(resets.at(-1), undefined);
   app.ontoolinput({ arguments: { ticket: "a-ticket" } });
+  const afterInput = resets.length;
+  app.ontoolresult({ content: [], _meta: { ticket: "a-ticket" } });
+  assert.equal(resets.length, afterInput);
+  app.ontoolinput({ arguments: { ticket: "a-ticket" } });
+  assert.equal(resets.length, afterInput + 1);
+  assert.equal(resets.at(-1), "a-ticket");
   app.onhostcontextchanged({ theme: "dark" });
   assert.equal(resets.at(-1), "a-ticket");
   app.onhostcontextchanged({ conversationId: "b" });
@@ -169,6 +206,13 @@ test("home controls follow the bound model and clear previous conversation data"
   assert.equal(getElementById("current-name").textContent, "");
   assert.equal(getElementById("current-meta").textContent, "");
   assert.equal(getElementById("recent").children.length, 0);
+  controls.draft();
+  assert.equal(getElementById("binding-badge").textContent, "草稿");
+  assert.equal(getElementById("session-model").disabled, true);
+  assert.equal(getElementById("session-hint").hidden, true);
+  controls.update({ current: session, recent: [], defaults: {}, selection: {} });
+  assert.equal(getElementById("binding-badge").textContent, "已绑定");
+  assert.equal(getElementById("session-hint").hidden, false);
 });
 
 async function withBridge(run) {
@@ -200,7 +244,26 @@ test("the MCP panel and scoped Bridge endpoint reject cross-conversation access"
   const ownFork = cli("a", "fork", first.threadId);
   const { ticket } = cli("a", "panel", first.threadId);
   const other = cli("b", "panel", second.threadId).ticket;
-  assert.equal((await tool("open_thread", { ticket })).isError, undefined);
+  const manual = (await paneTool("a", "connect_panel")).structuredContent;
+  assert.equal(manual.threadId, ownFork.threadId);
+  const oldBridgeTicket = other.split(".")[0] + "." + "A".repeat(43);
+  const restored = (await paneTool("b", "connect_panel", { ticket: oldBridgeTicket })).structuredContent;
+  assert.equal(restored.threadId, second.threadId);
+  assert.equal((await paneTool("b", "read_panel", { ticket: manual.ticket })).isError, true);
+  const switched = (await paneTool("b", "connect_panel", { ticket })).structuredContent;
+  assert.equal(switched.threadId, second.threadId);
+  assert.equal((await paneTool("b", "read_panel", { ticket: switched.ticket, threadId: first.threadId })).isError, true);
+  const targeted = (await paneTool("a", "connect_panel", { ticket })).structuredContent;
+  assert.deepEqual(targeted, { ticket, threadId: first.threadId });
+  assert.equal((await paneTool("b", "open_thread", { ticket })).isError, true);
+  const opened = await tool("open_thread", { ticket });
+  assert.equal(opened.isError, undefined);
+  assert.deepEqual(opened._meta, { ticket });
+  assert.equal(opened.structuredContent, undefined);
+  assert.ok(opened.content.every(block => !block.text.includes(ticket)));
+  const rejected = await tool("open_thread", { ticket: "invalid" });
+  assert.equal(rejected.isError, true);
+  assert.equal(rejected._meta, undefined);
   const scope = (await tool("read_panel", { ticket })).structuredContent;
   assert.equal(scope.activeThreadId, first.threadId);
   assert.deepEqual(new Set(scope.sessions.map(thread => thread.threadId)), new Set([first.threadId, ownFork.threadId]));
@@ -253,8 +316,63 @@ test("the MCP panel and scoped Bridge endpoint reject cross-conversation access"
   assert.equal((await tool("read_panel", { ticket: other, threadId: historicalId })).structuredContent.activeThreadId, historicalId);
 }));
 
+test("a mounted pane survives MCP re-registration and connects when a draft gains an owner", async () => {
+  let registered = false, hasOwner = false, poll, draftShown = false, misses = 0;
+  const elements = new Map(), rendered = [], calls = [];
+  const document = {
+    documentElement: { dataset: {} }, addEventListener() {},
+    getElementById(id) {
+      if (!elements.has(id)) elements.set(id, {});
+      return elements.get(id);
+    },
+  };
+  const context = vm.createContext({
+    document, window: { addEventListener() {} }, matchMedia: () => ({ matches: false }), AbortController,
+    setTimeout(fn, ms) { if (ms === 800) queueMicrotask(fn); else poll = fn; return 1; }, clearTimeout() {},
+    chatRenderer: () => state => rendered.push(state.activeThreadId),
+    panelControls: () => ({ reset() {}, draft() { draftShown = true; }, update() {}, loadModels() {} }),
+    SupervisorSDK: { App: class {
+      async connect() {
+        this.ontoolinput({ arguments: {} });
+        this.ontoolresult({ content: [{ type: "text", text: "old launch" }] });
+      }
+      getHostContext() { return { theme: "dark" }; }
+      async callServerTool({ name }) {
+        calls.push(name);
+        if (!registered) {
+          const status = ++misses % 2 ? "not found" : "is not ready (status MCP_SERVER_STATUS_PENDING)";
+          throw new Error('[permission_denied] permission_denied: mcp server "codex-supervisor_panel" ' + status);
+        }
+        if (name === "connect_panel") return { structuredContent: { ticket: hasOwner ? "grant" : null, threadId: hasOwner ? "bound" : null } };
+        if (name === "read_panel") return { structuredContent: { activeThreadId: "bound", home: { defaults: {} } } };
+        return { structuredContent: {} };
+      }
+    } },
+  });
+  for (const file of ["mcp/panel/view.js", "mcp/transport.js"]) vm.runInContext(fs.readFileSync(path.join(root, file), "utf8"), context);
+  await new Promise(setImmediate);
+  assert.equal(document.getElementById("panel-notice").textContent, "正在重新连接监管服务…");
+  registered = true;
+  await poll();
+  assert.equal(draftShown, true);
+  assert.equal(document.getElementById("home").hidden, false);
+  assert.equal(calls.includes("read_panel"), false);
+  hasOwner = true;
+  await poll();
+  assert.equal(rendered.at(-1), "bound");
+  registered = false;
+  await poll();
+  assert.equal(document.getElementById("thread").hidden, false);
+  assert.equal(document.getElementById("panel-notice").hidden, true);
+  registered = true;
+  await poll();
+  assert.equal(rendered.at(-1), "bound");
+  assert.equal(calls.at(-1), "read_panel");
+});
+
 test("pending session choices and global defaults apply to a new thread, and home excludes current", () => withBridge(async cli => {
-  const { ticket } = cli("a", "panel");
+  const { ticket, threadId } = (await paneTool("a", "connect_panel")).structuredContent;
+  assert.equal(threadId, null);
   const unbound = await result("read_panel", { ticket });
   assert.equal(unbound.home.current, null);
   assert.deepEqual(unbound.home.recent, []);
